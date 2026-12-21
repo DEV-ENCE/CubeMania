@@ -1,0 +1,792 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#80ca75}
+canvas{display:block;width:100%;height:100%;image-rendering:pixelated;touch-action:none;user-select:none;-webkit-touch-callout:none}
+</style>
+</head>
+<body>
+<canvas height="360"></canvas>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
+
+const CUBE_COUNT = 35; // 25–50
+const GROW_MS = 500, RESPAWN_MS = 900;
+// Random event times, in milliseconds.
+const EVENT_GAP=[20000,45000], COUNTDOWN_MS=5000, EVENT_MS=[20000,120000];
+const CURSOR_REACH=24; // extra click radius at +100%, in low-res pixels
+const EVENTS=[
+  {key:'points',name:'POINTS X',min:2,max:5,step:1,unit:''},
+  {key:'radius',name:'CURSOR RADIUS +',min:10,max:100,step:5,unit:'%'},
+  {key:'spawn',name:'SPAWN RATE +',min:10,max:100,step:5,unit:'%'},
+  {key:'luck',name:'CUBE LUCK +',min:5,max:50,step:5,unit:'%'}
+];
+const calm={points:1,radius:0,spawn:0,luck:0};
+let boost={...calm};
+// Left, right, top, relative spawn weight.
+const tiers=[null,
+ ['#e7e9ed','#c3c8d0','#ffffff',280],
+ ['#55c4fa','#318ee1','#9eeaff',200],
+ ['#ff9364','#ec584a','#ffc090',150],
+ ['#48e2c5','#1bb095','#a3ffdf',115],
+ ['#ac88ff','#7952d6','#dac4ff',85],
+ ['#ff83bd','#e5458c','#ffc1e0',65],
+ ['#6476ef','#4145bd','#9eb8ff',47],
+ ['#ff4b66','#c51e49','#ff94a4',32],
+ ['#c34ff1','#8d24ca','#f89dff',19],
+ ['#ffcb17','#f19300','#fff588',7]
+];
+function roll(){
+  let r=Math.random()*1000;
+  for(let i=1;i<=10;i++) if((r-=tiers[i][3])<0) return i;
+  return 10;
+}
+function luckyRoll(){
+  const value=roll();
+  return Math.random()<boost.luck/100 ? Math.max(value,roll()) : value;
+}
+function traits(value=roll()){
+  return {value,size:value===10?random(1.12,1.19):random(.63,1.08),phase:Math.random()*6.28};
+}
+const floorY=c=>c.y+rise*c.size/2;
+let rewards=[];
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d',{alpha:false});
+const landscape = document.createElement('canvas');
+const ground = landscape.getContext('2d');
+const random = (a,b)=>a+Math.random()*(b-a);
+const clamp = t=>Math.max(0,Math.min(1,t));
+const smooth = t=>t*t*(3-2*t);
+
+// Sound: drop your own .mp3 files into the sounds/ folder next to this file.
+// Missing files are skipped silently, so the game runs fine before you add them.
+const SFX={ // volumes are 0-1; jitter adds pitch variety; pace spaces rapid triggers (ms)
+  click:{file:'click.mp3',volume:.9,jitter:.08,pace:55},    // a cube shatters
+  points:{file:'points.mp3',volume:.55,jitter:.06,pace:55}, // coins are awarded
+  countdown:{file:'countdownfx.mp3',volume:.7},             // the event countdown ticks
+  legendary:{file:'legendarycube.mp3',volume:.85},          // a gold cube spawns
+  event:{file:'eventsfx.mp3',volume:.8}                     // an event starts
+};
+// Soundtrack: loops forever, fading out before each seam and back in after it.
+const MUSIC={file:'soundtrack.mp3',volume:.45,fadeIn:1500,fadeOut:2000};
+const music=new Audio('sounds/'+MUSIC.file);
+music.loop=true;music.preload='auto';music.volume=0;
+setInterval(()=>{
+  if(music.paused || music.error || !music.duration) return;
+  const t=music.currentTime,d=music.duration;
+  music.volume=MUSIC.volume*Math.min(1,t*1000/MUSIC.fadeIn)*clamp((d-t)*1000/MUSIC.fadeOut);
+},200);
+// One independent voice per trigger, so sounds never cut each other off; when
+// pops come faster than pace, triggers queue evenly instead of being dropped.
+const ac=(window.AudioContext||window.webkitAudioContext)?new (window.AudioContext||window.webkitAudioContext)():null;
+const buffers={},voices={},domPool={};
+let useDom=!ac,settled=0,ready=0;
+const total=Object.keys(SFX).length,master=ac?ac.createDynamicsCompressor():null;
+// The soundtrack stays a plain <audio> element: routing it through the graph
+// silences it on file:// pages and some mobile browsers.
+if(master){
+  master.threshold.value=-6;master.knee.value=6;master.ratio.value=4;
+  master.attack.value=.003;master.release.value=.25;
+  master.connect(ac.destination);
+}
+// Every effect plus the music counts toward the loading screen.
+const ASSETS=total+1;
+const markAsset=()=>ready++;
+const dead={};
+function buildDom(){
+  for(const key in SFX){
+    const list=[];
+    for(let i=0;i<3;i++){
+      const a=new Audio('sounds/'+SFX[key].file);
+      a.preload='auto';
+      list.push(a);
+    }
+    list[0].addEventListener('canplaythrough',markAsset,{once:true});
+    list[0].addEventListener('error',markAsset,{once:true});
+    domPool[key]=list;
+  }
+}
+if(useDom) buildDom();
+else for(const key in SFX){
+  fetch('sounds/'+SFX[key].file)
+    .then(r=>r.ok?r.arrayBuffer():Promise.reject())
+    .then(raw=>ac.decodeAudioData(raw))
+    .then(buffer=>{buffers[key]=buffer;markAsset();})
+    .catch(()=>{dead[key]=true;})
+    .finally(()=>{
+      if(++settled<total) return;
+      if(!Object.keys(buffers).length){useDom=true;buildDom();}
+      else for(const key in dead) markAsset();
+    });
+}
+music.addEventListener('canplaythrough',markAsset,{once:true});
+music.addEventListener('error',markAsset,{once:true});
+// Never let a stalled resource hold the loading screen hostage.
+setTimeout(()=>{ready=Math.max(ready,ASSETS);},15000);
+function sfx(key){
+  const sound=SFX[key];
+  if(useDom){ // no WebAudio or no fetch access (file://): cycle pooled elements
+    if(!domPool[key]) return;
+    const now=performance.now();
+    if(now-(voices[key]||0)<(sound.pace||45)) return;
+    voices[key]=now;
+    const a=domPool[key].find(x=>x.paused)||domPool[key][0];
+    a.volume=sound.volume;
+    a.playbackRate=sound.jitter?1+(Math.random()*2-1)*sound.jitter:1;
+    a.currentTime=0;
+    a.play().catch(()=>{});
+    return;
+  }
+  const buffer=buffers[key];
+  if(!buffer) return;
+  if(ac.state!=='running'){ac.resume().then(()=>sfx(key)).catch(()=>{});return;}
+  const now=ac.currentTime,at=Math.max(now,voices[key]||0);
+  if(at-now>.2) return; // keep the queue short during long sweeps
+  voices[key]=at+(sound.pace||45)/1000;
+  const source=ac.createBufferSource();
+  source.buffer=buffer;
+  source.playbackRate.value=sound.jitter?1+(Math.random()*2-1)*sound.jitter:1;
+  const gain=ac.createGain();
+  gain.gain.value=sound.volume;
+  source.connect(gain).connect(master);
+  source.start(at);
+}
+// Sound can only start by itself where the browser allows autoplay, so the
+// soundtrack keeps trying at startup and every couple of seconds and begins
+// the instant it is permitted — a click is only the fallback, never required.
+const tryMusic=()=>{if(!music.error && music.paused) music.play().catch(()=>{});};
+tryMusic();
+setInterval(tryMusic,2000);
+window.addEventListener('pointerdown',()=>{ac?.resume?.();tryMusic();},{passive:true});
+window.addEventListener('keydown',tryMusic);
+
+// Persistence: the whole run — score, cube field, event timer — is written to
+// a cookie every second and again whenever the tab hides or closes, so a
+// crash, outage or accidental tab-out never costs more than a second of
+// progress. localStorage keeps a mirror for browsers that refuse cookies on
+// local pages; either store is accepted on load, and a corrupt or missing
+// save just starts a fresh game.
+const SAVE_KEY='cubemania-save',SAVE_MAX_AGE=34560000; // ~400 days
+let save=null;
+function packSave(){
+  const all=game.cubes.concat(game.spare);
+  // Spare slots carry no traits until promoted, so they pack as x.y.0.0.0.
+  const cubes=all.map(c=>Math.round(c.x)+'.'+Math.round(c.y)+'.'+(c.value||0)+'.'
+    +Math.round((c.size||0)*100)+'.'+Math.round((c.phase||0)*1000)).join('|');
+  const e=event.phase==='on'
+    ?'2.'+event.ei+'.'+boost[EVENTS[event.ei].key]+'.'+Math.round(event.left)+'.'+Math.round(event.total)
+    :(event.phase==='count'?1:0)+'.-1.0.'+Math.round(event.left)+'.0';
+  return ['1',String(Math.max(0,Math.floor(game.coins))),game.w+'.'+game.h,cubes,e].join('~');
+}
+function writeSave(){
+  const data=packSave();
+  try{document.cookie=SAVE_KEY+'='+data+';max-age='+SAVE_MAX_AGE+';samesite=lax';}catch(e){}
+  try{localStorage.setItem(SAVE_KEY,data);}catch(e){}
+}
+function parseSave(str){
+  try{
+    const [ver,coins,dims,list,ev]=str.split('~');
+    const [w,h]=dims.split('.').map(Number),coinsN=+coins;
+    if(ver!=='1'||!(coinsN>=0)||!(w>=120)||!(h>=120)) return null;
+    const cubes=list.split('|').map(s=>{
+      const [x,y,v,sz,ph]=s.split('.').map(Number);
+      if(!(x>=0&&y>=0&&v>=0&&v<=10)) return null;
+      // 0 marks a traitless spare; real cubes must carry valid traits.
+      if(v>0&&!(sz>=50&&sz<=130&&ph>=0&&ph<=6300)) return null;
+      return {x,y,value:v,size:sz/100,phase:ph/1000};
+    });
+    if(!cubes.length||cubes.some(q=>!q)) return null;
+    const [phase,k,v,left,total]=ev.split('.').map(Number);
+    if(!(phase>=0&&phase<=2&&left>=0)) return null;
+    return {coins:coinsN,w,h,cubes:cubes.slice(0,CUBE_COUNT),spare:cubes.slice(CUBE_COUNT),
+      event:{phase,k,v,left,total}};
+  }catch(e){return null;}
+}
+function readSave(){
+  try{
+    const m=document.cookie.match(/(?:^|;\s*)cubemania-save=([^;]*)/);
+    if(m){const s=parseSave(m[1]);if(s)return s;}
+  }catch(e){}
+  try{const s=parseSave(localStorage.getItem(SAVE_KEY));if(s)return s;}catch(e){}
+  return null;
+}
+save=readSave();
+setInterval(()=>{if(game&&!loader)writeSave();},1000);
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&game&&!loader)writeSave();});
+window.addEventListener('pagehide',()=>{if(game&&!loader)writeSave();});
+window.addEventListener('beforeunload',()=>{if(game&&!loader)writeSave();});
+
+// Loading: the terrain stays empty while the sounds preload; a big white cube
+// rises from the ground as the progress bar, then fades out while the counter
+// fades in and the cubes pop up one by one in random order.
+const LOADER_MIN=1200,LOADER_FADE=600,LOADER_STAGGER=1400,LOADER_DELAY=1000;
+let loader={start:performance.now(),disp:0,doneAt:0,spawned:false};
+const loaderCube={x:0,y:0,size:2.6};
+let counterAlpha=0;
+function spawnAll(now){
+  game=layout(innerWidth/innerHeight,CUBE_COUNT,null,now);
+  if(save){
+    // Bring back the saved run: score, traits and positions (scaled into the
+    // current viewport when the window changed since the save). Saved spots
+    // that no longer fit the layout keep their fresh random one instead.
+    const all=game.cubes.concat(game.spare),saved=[...save.cubes,...save.spare];
+    const sx=game.w/save.w,sy=game.h/save.h;
+    for(let i=0;i<all.length;i++){
+      const c=all[i],q=saved[i];
+      if(q){
+        const p={x:Math.round(q.x*sx),y:Math.round(q.y*sy)};
+        if(inside(p,game.w,game.h)&&all.every(r=>r===c||separated(p,r))){c.x=p.x;c.y=p.y;}
+        if(q.value){c.value=q.value;c.size=q.size;c.phase=q.phase;}
+      }
+      c.born=now+LOADER_DELAY+250+Math.random()*LOADER_STAGGER;c.grow=GROW_MS;
+    }
+    game.coins=save.coins;
+    const ev=save.event;
+    if(ev.phase===2&&ev.k>=0&&ev.k<EVENTS.length&&ev.v>0){
+      boost={...calm,[EVENTS[ev.k].key]:ev.v};
+      event={phase:'on',left:ev.left,total:ev.total,ei:ev.k,
+        label:words(EVENTS[ev.k].name+ev.v+EVENTS[ev.k].unit)};
+    }else if(ev.phase===1) event={phase:'count',left:ev.left};
+    else event={phase:'wait',left:ev.left};
+  }else for(const c of game.cubes){
+    c.born=now+LOADER_DELAY+250+Math.random()*LOADER_STAGGER;c.grow=GROW_MS;
+  }
+  terrain();
+  pieces=[];rewards=[];
+}
+function drawLoader(now){
+  if(loader.doneAt){
+    counterAlpha=Math.min(1,(now-loader.doneAt)/LOADER_FADE);
+    if(!loader.spawned && counterAlpha>=.35){loader.spawned=true;spawnAll(now);}
+    if(counterAlpha>=1){loader=null;counterAlpha=1;return;}
+  }else{
+    const target=Math.min(ready/ASSETS,(now-loader.start)/LOADER_MIN);
+    loader.disp=Math.min(1,loader.disp+(target-loader.disp)*.12);
+    if(target>=1 && loader.disp>=.995){loader.doneAt=now;tryMusic();}
+    counterAlpha=0;
+  }
+  const g=smooth(clamp(loader.disp))*loaderCube.size;
+  loaderCube.x=game.w/2;
+  loaderCube.y=game.h/2-rise*loaderCube.size/2;
+  ctx.globalAlpha=1-counterAlpha;
+  shadow(loaderCube,g);
+  drawCube(loaderCube.x,floorY(loaderCube),loaderCube.size,g,1);
+  ctx.globalAlpha=1;
+}
+
+// Project a unit cube with the original camera, at 24 low-resolution pixels per unit.
+const camera = new THREE.OrthographicCamera(-7.5,7.5,7.5,-7.5,0.1,100);
+camera.position.set(8,7.5,10);
+camera.lookAt(0,0,0);
+camera.updateMatrixWorld();
+function project(x,y,z){
+  const p = new THREE.Vector3(x,y,z).project(camera);
+  return [180*p.x,-180*p.y];
+}
+const rise = -project(0,1,0)[1];
+const tilt = Math.sqrt(1-(rise/24)**2);
+const base = [[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]].map(([x,z])=>project(x,0,z));
+const digits = [
+ [30,51,51,51,51,51,30], [12,28,12,12,12,12,63],
+ [30,51,3,6,12,24,63], [30,51,3,14,3,51,30],
+ [6,14,30,54,63,6,6], [63,48,62,3,3,51,30],
+ [14,24,48,62,51,51,30], [63,3,6,12,24,24,24],
+ [30,51,51,30,51,51,30], [30,51,51,31,3,6,28]
+];
+// Abbreviate big scores: 1000 and 5000 stay raw, then 10k, 10.1k, 200.3k, 1m,
+// up through qa (quadrillion) and qi (quintillion).
+const SUFFIX=['','k','m','b','t','qa','qi'];
+function abbrev(n){
+  if(n<10000) return String(Math.floor(n));
+  let i=Math.min(Math.floor(Math.log10(n)/3),SUFFIX.length-1),v=n/10**(3*i);
+  if(v>=999.95 && i<SUFFIX.length-1){i++;v/=1000;}
+  return v.toFixed(1).replace(/\.0$/,'')+SUFFIX[i];
+}
+function counter(){
+  if(counterAlpha<=0) return;
+  const text=abbrev(game.coins);
+  const left=canvas.width/2-(text.length*8-2);
+  ctx.globalAlpha=counterAlpha;
+  ctx.fillStyle='#fff';
+  for(let i=0;i<text.length;i++){
+    (digits[text[i]]||letters[text[i].toUpperCase()]).forEach((row,y)=>{
+      for(let x=0;x<6;x++) if(row&(32>>x)) ctx.fillRect(left+i*16+x*2,15+y*2,2,2);
+    });
+  }
+  ctx.globalAlpha=1;
+}
+
+// Screen-space bounds include the entire projected solid, not just its base.
+function inside(p,w,h){
+  return !(p.x<182 && p.y>h-54) && p.x>=26 && p.x<=w-28 && p.y>=29 && p.y<=h-30 &&
+    (p.y>=61 || Math.abs(p.x-w/2)>Math.min(110,w*.31));
+}
+function separated(a,b){
+  const dx=Math.abs(a.x-b.x), dy=Math.abs(a.y-b.y);
+  return dx>=46 || dy+dx*.49>=51;
+}
+function spot(w,h,occupied,tries=400,bestOf=1){
+  let best=null, score=-1;
+  for(let n=0;n<tries;n++){
+    const p={x:random(26,w-28),y:random(29,h-30)};
+    if(!inside(p,w,h) || !occupied.every(q=>separated(p,q))) continue;
+    let d=Infinity;
+    for(const q of occupied) d=Math.min(d,Math.hypot(p.x-q.x,p.y-q.y));
+    if(d>score){score=d;best=p;}
+    if(--bestOf===0) break;
+  }
+  return best;
+}
+function layout(aspect,count,previous,now){
+  let h=360;
+  for(let pass=0;;pass++){
+    const w=2*Math.round(h*aspect/2);
+    const slots=[];
+    if(w>120 && w*h>count*2300){
+      const moved=[];
+      if(previous){
+        for(const c of previous.cubes){
+          const p={...c,x:c.x+(w-previous.w)/2,y:c.y+(h-previous.h)/2};
+          if(inside(p,w,h)) slots.push(p); else moved.push(c);
+        }
+      }
+      while(slots.length<count+2){
+        const p=spot(w,h,slots,900,4);
+        if(!p) break;
+        slots.push({...moved.pop(),...p});
+      }
+      if(slots.length===count+2){
+        const cubes=slots.slice(0,count);
+        if(!previous){
+          for(const c of cubes) Object.assign(c,spawnTraits(cubes),{born:now});
+        }
+        return {w,h,cubes,spare:slots.slice(count),coins:previous?.coins??0};
+      }
+    }
+    // Only widen the view if the viewport cannot pack the requested population.
+    if(pass%2===1) h=2*Math.ceil(Math.max(h*1.045,Math.sqrt(count*3000/aspect),150/aspect)/2);
+  }
+}
+function spawnTraits(cubes){
+  let value=luckyRoll();
+  if(value===10 && cubes.some(c=>c.value===10)){
+    do { value=roll(); } while(value===10);
+  }
+  return traits(value);
+}
+function replace(state,index,now){
+  const old=state.cubes[index];
+  let next=spot(state.w,state.h,[...state.cubes,...state.spare],120);
+  if(!next){
+    const n=Math.floor(Math.random()*state.spare.length);
+    next=state.spare[n];
+    state.spare[n]=old;
+  }
+  const speed=1+boost.spawn/100;
+  const fresh=spawnTraits(state.cubes);
+  state.cubes[index]={x:next.x,y:next.y,...fresh,born:now+RESPAWN_MS/speed,grow:GROW_MS/speed};
+  if(fresh.value===10) sfx('legendary');
+  state.coins+=old.value*boost.points;
+  return old;
+}
+
+// The same pixel-center scan conversion is used for drawing and picking.
+function span(points,y){
+  let lo=Infinity, hi=-Infinity;
+  for(let i=0,j=points.length-1;i<points.length;j=i++){
+    const a=points[j],b=points[i];
+    if((a[1]>y)===(b[1]>y)) continue;
+    const x=a[0]+(b[0]-a[0])*(y-a[1])/(b[1]-a[1]);
+    lo=Math.min(lo,x); hi=Math.max(hi,x);
+  }
+  return [Math.ceil(lo-.5),Math.ceil(hi-.5)];
+}
+function polygon(points,color,target=ctx){
+  target.fillStyle=color;
+  const ys=points.map(p=>p[1]);
+  const end=Math.ceil(Math.max(...ys)-.5);
+  for(let y=Math.ceil(Math.min(...ys)-.5);y<end;y++){
+    const [a,b]=span(points,y+.5);
+    if(b>a) target.fillRect(a,y,b-a,1);
+  }
+}
+function footprint(x,y,size){return base.map(([u,v])=>[x+u*size,y+v*size]);}
+function faces(x,y,size,height){
+  const b=footprint(x,y,size),t=b.map(([u,v])=>[u,v-rise*height]);
+  return [[t[3],t[2],b[2],b[3]],[t[2],t[1],b[1],b[2]],t];
+}
+function drawCube(x,y,size,height,value){
+  const [left,right,top]=faces(x,y,size,height), colors=tiers[value];
+  polygon(left,colors[0]);polygon(right,colors[1]);polygon(top,colors[2]);
+}
+function growth(c,now){return smooth(clamp((now-c.born)/(c.grow||GROW_MS)));}
+function near(face,x,y,reach){
+  return face.some((b,i)=>{
+    const a=face[(i+face.length-1)%face.length],dx=b[0]-a[0],dy=b[1]-a[1];
+    const t=clamp(((x-a[0])*dx+(y-a[1])*dy)/(dx*dx+dy*dy||1));
+    return Math.hypot(x-a[0]-t*dx,y-a[1]-t*dy)<=reach;
+  });
+}
+function tap(state,x,y,time,now){
+  const reach=CURSOR_REACH*boost.radius/100;
+  for(let i=0;i<state.cubes.length;i++){
+    const c=state.cubes[i], height=growth(c,time)*c.size;
+    if(height<=0 || Math.abs(c.x-x)>22+reach || Math.abs(c.y-y)>24+reach) continue;
+    const hit=faces(c.x,floorY(c),c.size,height).some(face=>{
+      const [a,b]=span(face,y+.5);return (a<=x && x<b) || (reach>0 && near(face,x+.5,y+.5,reach));
+    });
+    if(hit) return replace(state,i,now);
+  }
+  return null;
+}
+function check(){
+  for(const count of [25,35,50]){
+    let s=layout(16/9,count,null,-500), expected=0,now=0;
+    for(let i=0;i<150;i++){
+      now+=22;
+      if(i===50 || i===100) s=layout(i===50 ? .48 : 1.5,count,s,now);
+      const index=i%count,c=s.cubes[index];
+      now=Math.max(now,c.born+150);
+      const x=Math.floor(c.x),y=Math.floor(c.y+c.size*rise*(1-growth(c,now))/2);
+      const old=tap(s,x,y,now,now), pending=s.cubes[index];
+      expected+=c.value;
+      if(old!==c || tap(s,x,y,now,now) || s.coins!==expected || s.cubes.length!==count || !separated(c,pending) || pending.born!==now+RESPAWN_MS || growth(pending,now)!==0) throw Error('Click check failed');
+      const all=s.cubes.concat(s.spare);
+      for(let a=0;a<all.length;a++){
+        if(!inside(all[a],s.w,s.h)) throw Error('Bounds check failed');
+        for(let b=0;b<a;b++) if(!separated(all[a],all[b])) throw Error('Spacing check failed');
+      }
+    }
+  }
+}
+
+let game, heights, natural, tufts, pieces=[];
+const greens=['#68b965','#71c16a','#7ac771','#81cc75','#89d17a','#91d67f','#99da85'];
+function terrain(){
+  const {w,h}=game;
+  canvas.width=landscape.width=w;canvas.height=landscape.height=h;
+  natural=new Float32Array(w*h);
+  heights=new Float32Array(w*h);
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    natural[y*w+x]=4.1*Math.sin(x*.025+y*.014)*Math.cos(y*.044-x*.009)
+      +2.9*Math.sin(y*.059+x*.012)+1.7*Math.cos(x*.042-y*.035);
+  }
+  tufts=[];
+  for(let i=0;i<w*h/820;i++){
+    const t={x:Math.floor(random(3,w-4)),y:Math.floor(random(4,h-2)),style:Math.floor(Math.random()*3)};
+    if(t.y<40 && Math.abs(t.x-w/2)<90) continue;
+    if(tufts.every(q=>Math.abs(q.x-t.x)>10 || Math.abs(q.y-t.y)>7)) tufts.push(t);
+  }
+  paintGround();
+}
+function paintGround(){
+  const {w,h}=game;
+  heights.set(natural);
+  // Level the surface under each footprint, blending back into the surrounding hill.
+  for(const c of game.cubes){
+    const cx=c.x,cy=floorY(c);
+    const z=natural[Math.round(cy)*w+Math.round(cx)];
+    for(let y=Math.max(0,Math.floor(cy-18));y<Math.min(h,cy+18);y++){
+      for(let x=Math.max(0,Math.floor(cx-34));x<Math.min(w,cx+34);x++){
+        const radius=Math.hypot(x-cx,(y-cy)/tilt);
+        if(radius>=33) continue;
+        const k=y*w+x;
+        const influence=1-smooth(clamp((radius-18)/15));
+        if(radius<=18 || heights[k]===natural[k]) heights[k]+=influence*(z-heights[k]);
+      }
+    }
+  }
+  const image=ground.createImageData(w,h), data=image.data;
+  const palette=greens.map(s=>[1,3,5].map(i=>parseInt(s.slice(i,i+2),16)));
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    const k=y*w+x;
+    const right=k+(x<w-1?1:0),left=k-(x?1:0);
+    const down=k+(y<h-1?w:0),up=k-(y?w:0);
+    const broad=5*(natural[right]-natural[left])+2.6*(natural[down]-natural[up]);
+    const local=5*(heights[right]-heights[left])+2.6*(heights[down]-heights[up]);
+    const light=Math.round(3+.84*broad+.16*local);
+    const rgb=palette[Math.max(0,Math.min(6,light))];
+    data[4*k]=rgb[0];data[4*k+1]=rgb[1];data[4*k+2]=rgb[2];data[4*k+3]=255;
+  }
+  ground.putImageData(image,0,0);
+  for(const {x,y,style} of tufts){
+    ground.fillStyle='#529e51';
+    ground.fillRect(x-1,y,3,1);ground.fillRect(x-2,y-1,2,1);
+    ground.fillRect(x+1,y-1,1,1);ground.fillRect(x+2,y-2,1,1);
+    if(style!==1) ground.fillRect(x,y-3,1,3);
+    if(style===2) ground.fillRect(x-3,y-2,1,1);
+    ground.fillStyle='#a6df84';ground.fillRect(x-1,y-2,1,1);
+  }
+}
+function elevation(x,y){
+  return heights[Math.max(0,Math.min(game.h-1,Math.round(y)))*game.w+Math.max(0,Math.min(game.w-1,Math.round(x)))];
+}
+function shadow(c,height,target=ctx){
+  const y=floorY(c),b=footprint(c.x,y,c.size);
+  const offset=([u,v])=>{
+    const x=u+6*height,py=v+2*height;
+    return [x,py+elevation(c.x,y)-elevation(x,py)];
+  };
+  polygon([b[0],b[1],offset(b[1]),offset(b[2]),b[2],b[3]],'#5aa458',target);
+}
+const solids=new WeakMap();
+function solid(c){
+  let sprite=solids.get(c);
+  const x=Math.floor(c.x)-32,y=Math.floor(c.y)-32;
+  if(!sprite){
+    sprite=document.createElement('canvas');sprite.width=sprite.height=64;
+    const g=sprite.getContext('2d');g.translate(-x,-y);
+    shadow(c,c.size,g);
+    faces(c.x,floorY(c),c.size,c.size).forEach((face,i)=>polygon(face,tiers[c.value][i],g));
+    solids.set(c,sprite);
+  }
+  ctx.drawImage(sprite,x,y);
+}
+function shatter(c,time,now){
+  const angle=random(0,Math.PI*2);
+  rewards.push({x:c.x,y:c.y,value:c.value,points:c.value*boost.points,born:now});
+  for(let i=0;i<6;i++){
+    const a=angle+i*Math.PI/3+random(-.22,.22),r=random(12,25)*c.size;
+    pieces.push({x:c.x,y:floorY(c),value:c.value,dx:r*Math.cos(a),dy:r*Math.sin(a)*tilt,
+      z:rise*c.size*growth(c,time)*random(.28,.92),arc:random(6,14),size:c.size*random(.13,.23),born:now,life:random(365,500)});
+  }
+}
+// Shared, fixed-size sprite cache: no per-frame gradients or ray rasterization.
+const glows=new Map();
+function glowSprite(v){
+  if(glows.has(v)) return glows.get(v);
+  const sprite=document.createElement('canvas');
+  sprite.width=sprite.height=120;
+  const g=sprite.getContext('2d'),gold=v===10;
+  g.translate(60,60);
+  const glow=g.createRadialGradient(0,0,0,0,0,gold?53:60);
+  glow.addColorStop(0,gold?'#fff984':tiers[v][2]);
+  glow.addColorStop(.38,gold?'#ffed60bd':tiers[v][0]+'88');
+  glow.addColorStop(1,gold?'#ffcb0000':tiers[v][0]+'00');
+  g.fillStyle=glow;
+  g.fillRect(-60,-60,120,120);
+  if(gold){
+    const light=g.createRadialGradient(0,0,10,0,0,58);
+    light.addColorStop(0,'#fffec5');light.addColorStop(.5,'#fff68099');light.addColorStop(1,'#fff27400');
+    g.fillStyle=light;g.beginPath();
+    for(let i=0;i<16;i++){
+      const a=i*Math.PI/8,r=i%2?43:58;
+      g.moveTo(0,0);
+      for(const d of [-.092,.092]) g.lineTo(r*Math.cos(a+d),r*Math.sin(a+d));
+      g.closePath();
+    }
+    g.fill();
+  }
+  glows.set(v,sprite);
+  return sprite;
+}
+let particleBudget=96;
+function aura(c,now,t){
+  const {x,y,value:v}=c,gold=v===10,clock=now*.001+c.phase;
+  const r=gold?60:Math.round(30*c.size);
+  ctx.save();ctx.globalAlpha=t;
+  ctx.translate(Math.round(x),Math.round(y));
+  if(gold) ctx.rotate(clock*.18);
+  ctx.drawImage(glowSprite(v),-r,-r,2*r,2*r);
+  ctx.restore();
+  const n=Math.min(particleBudget,gold?16:2*(v-5));
+  particleBudget-=n;
+  for(let i=0;i<n;i++){
+    const f=(clock*.52+i*.618)%1,a=i*2.4+c.phase+clock*.24;
+    const r=(19+5*Math.sin(i*83))*c.size+(gold?9:2);
+    const px=Math.round(x+r*Math.cos(a)),py=Math.round(y+.74*r*Math.sin(a)+8-21*f);
+    const pulse=Math.sin(f*Math.PI);
+    ctx.globalAlpha=t*Math.min(1,pulse*1.8);
+    ctx.fillStyle=gold?'#fff99a':tiers[v][2];
+    const arm=pulse>.76 && i%2===0?2:0;
+    if(arm){ctx.fillRect(px-arm,py,5,1);ctx.fillRect(px,py-arm,1,5);}
+    ctx.fillStyle=i%3===0 && gold?'#ffdc23':'#fff';
+    ctx.fillRect(px,py,arm?1:2,arm?1:2);
+  }
+  ctx.globalAlpha=1;
+}
+function reward(p,now){
+  const f=clamp((now-p.born)/850);
+  const text='+'+abbrev(p.points);
+  const x=Math.round(p.x-4*text.length),y=Math.max(3,Math.round(p.y-6-26*(1-(1-f)**2)));
+  ctx.globalAlpha=clamp((1-f)*4);
+  for(const offset of [1,0]){
+    ctx.fillStyle=offset?'#365e41':p.value===10?'#fff78d':'white';
+    for(let i=0;i<text.length;i++){
+      const glyph=i===0?[0,12,12,63,12,12,0]:digits[text[i]];
+      glyph.forEach((row,j)=>{for(let k=0;k<6;k++) if(row&(32>>k)) ctx.fillRect(x+i*8+k,y+j+offset,1,1);});
+    }
+  }
+  ctx.globalAlpha=1;
+}
+// Events: wait, count down, then run.
+const letters={
+  A:[12,30,51,51,63,51,51],B:[62,51,51,62,51,51,62],C:[30,51,48,48,48,51,30],
+  D:[60,54,51,51,51,54,60],E:[63,48,48,62,48,48,63],I:[63,12,12,12,12,12,63],
+  K:[51,54,60,56,60,54,51],L:[48,48,48,48,48,48,63],M:[51,45,45,33,33,33,33],N:[51,59,59,63,55,55,51],
+  O:[30,51,51,51,51,51,30],P:[62,51,51,62,48,48,48],Q:[30,51,51,51,51,51,61],R:[62,51,51,62,60,54,51],
+  S:[31,48,48,30,3,3,62],T:[63,12,12,12,12,12,12],U:[51,51,51,51,51,51,30],
+  W:[51,51,51,63,63,63,51],X:[51,51,30,12,30,51,51],
+  '+':[0,12,12,63,12,12,0],'%':[49,50,6,12,24,19,35],':':[0,12,12,0,12,12,0],'.':[0,0,0,0,0,12,12]
+};
+function words(text){
+  const sprite=document.createElement('canvas');
+  sprite.width=text.length*8-2;sprite.height=7;
+  const g=sprite.getContext('2d');g.fillStyle='#fff';
+  [...text].forEach((ch,i)=>(digits[ch]||letters[ch])?.forEach((row,y)=>{
+    for(let x=0;x<6;x++) if(row&(32>>x)) g.fillRect(i*8+x,y,1,1);
+  }));
+  return sprite;
+}
+const step=(min,max,by)=>min+by*Math.floor(Math.random()*((max-min)/by+1));
+let event={phase:'wait',left:random(...EVENT_GAP)};
+function updateEvent(dt){
+  if(loader) return; // the event clock starts once the loading screen is gone
+  event.left-=dt;
+  if(event.phase==='count' && event.left>0){
+    const tick=Math.ceil(event.left/1000);
+    if(tick!==event.tick){event.tick=tick;sfx('countdown');}
+  }
+  if(event.left>0) return;
+  if(event.phase==='wait') event={phase:'count',left:COUNTDOWN_MS};
+  else if(event.phase==='count'){
+    const i=Math.floor(Math.random()*EVENTS.length),e=EVENTS[i];
+    const value=step(e.min,e.max,e.step),total=random(...EVENT_MS);
+    boost={...calm,[e.key]:value};
+    event={phase:'on',left:total,total,ei:i,label:words(e.name+value+e.unit)};
+    sfx('event');
+  } else {
+    boost={...calm};
+    event={phase:'wait',left:random(...EVENT_GAP)};
+  }
+}
+function drawEvent(){
+  if(loader) return;
+  const {w,h}=game;
+  if(event.phase==='count'){
+    const sprite=words(String(Math.ceil(event.left/1000)));
+    ctx.drawImage(sprite,Math.round((w-sprite.width)/2),Math.round(h/2-3));
+  }
+  if(event.phase!=='on') return;
+  // Pop in at the center at native size — the same crisp 1:1 scale as the
+  // counter — hold, then glide to the bottom-left corner. No scaling, so the
+  // pixel glyphs never blur.
+  const age=event.total-event.left,label=event.label;
+  const pop=clamp(age/300),move=smooth(clamp((age-1600)/500));
+  const x=Math.round((w-label.width)/2*(1-move)+8*move);
+  const y=Math.round(((h-label.height)/2-4*(1-pop))*(1-move)+(h-26)*move);
+  ctx.globalAlpha=move?1:pop;
+  ctx.drawImage(label,x,y);
+  ctx.globalAlpha=1;
+  if(move===1){
+    const t=Math.ceil(event.left/1000);
+    ctx.drawImage(words(Math.floor(t/60)+':'+String(t%60).padStart(2,'0')),8,h-15);
+  }
+}
+
+let frame=0,shown=0,dirty=false,idle=false;
+const strokes=new Map();
+function schedule(){if(!frame) frame=requestAnimationFrame(draw);}
+function draw(now){
+  frame=0;
+  if(idle && !dirty && now-shown<32){schedule();return;}
+  if(dirty){paintGround();dirty=false;}
+  const dt=shown?Math.max(0,Math.min(100,now-shown)):0;
+  shown=now;particleBudget=96;
+  updateEvent(dt);
+  ctx.drawImage(landscape,0,0);
+  let growing=false;
+  for(const c of game.cubes){
+    const t=growth(c,now);
+    if(t<1) growing=true;
+    if(t>0 && c.value>=7){aura(c,now,t);}
+  }
+  pieces=pieces.filter(p=>now-p.born<p.life);
+  for(const p of pieces){
+    const t=clamp((now-p.born)/p.life),x=p.x+t*p.dx,y=p.y+t*p.dy;
+    const floor=y+elevation(p.x,p.y)-elevation(x,y);
+    const z=(1-t)*(p.z+4*p.arc*t);
+    drawCube(x,floor-z,p.size,p.size,p.value);
+  }
+  for(const c of game.cubes){
+    const t=growth(c,now);
+    if(t===1) solid(c);
+    else if(t>0){shadow(c,t*c.size);drawCube(c.x,floorY(c),c.size,t*c.size,c.value);}
+  }
+  if(loader){drawLoader(now);growing=true;}
+  rewards=rewards.filter(p=>now-p.born<850);
+  for(const p of rewards) reward(p,now);
+  counter();
+  drawEvent();
+  idle=!growing && !pieces.length && !rewards.length && !(event.phase==='on' && event.total-event.left<2000);
+  schedule();
+}
+function resize(){
+  if(!innerWidth || !innerHeight) return;
+  const now=performance.now();
+  game=layout(innerWidth/innerHeight,loader&&!loader.spawned?0:CUBE_COUNT,game,now);
+  pieces=[];rewards=[];strokes.clear();dirty=idle=false;
+  terrain();ctx.imageSmoothingEnabled=false;
+  cancelAnimationFrame(frame);draw(now);
+}
+// Trace the visible pixels between samples, even when pointer events are sparse.
+function sweep(state,a,b,time,now,onHit){
+  const dx=b.x-a.x,dy=b.y-a.y,n=Math.max(1,Math.abs(dx),Math.abs(dy));
+  for(let i=1;i<=n;i++){
+    const x=Math.round(a.x+dx*i/n),y=Math.round(a.y+dy*i/n);
+    let hit;
+    while((hit=tap(state,x,y,time,now))) onHit(hit,time,now);
+  }
+}
+function pop(c,time,now){
+  sfx('click');sfx('points');
+  shatter(c,time,now);
+  if(pieces.length>72) pieces.splice(0,pieces.length-72);
+  dirty=true;schedule();
+}
+function trace(e){
+  const b={x:Math.floor(clamp(e.clientX/innerWidth)*game.w),y:Math.floor(clamp(e.clientY/innerHeight)*game.h)};
+  const a=strokes.get(e.pointerId);
+  if(a && a.x===b.x && a.y===b.y) return;
+  strokes.set(e.pointerId,b);
+  sweep(game,a||b,b,shown,performance.now(),pop);
+}
+canvas.onpointerdown=e=>{
+  if(e.button!==0 || !game) return;
+  canvas.setPointerCapture(e.pointerId);
+  trace(e);
+};
+canvas.onpointermove=e=>{
+  if(!strokes.has(e.pointerId)) return;
+  if(e.pointerType==='mouse' && !(e.buttons&1)){strokes.delete(e.pointerId);return;}
+  const samples=e.getCoalescedEvents?.();
+  if(samples?.length) for(const sample of samples) trace(sample);
+  trace(e);
+};
+canvas.onpointerup=e=>{
+  if(strokes.has(e.pointerId)) trace(e);
+  strokes.delete(e.pointerId);
+};
+canvas.onpointercancel=canvas.onlostpointercapture=e=>strokes.delete(e.pointerId);
+window.addEventListener('resize',resize);
+resize();
+// Optional in-browser regression checks, kept off the normal startup path.
+if(location.hash==='#test'){
+  check();
+  const s=layout(16/9,CUBE_COUNT,null,-500);
+  const total=s.cubes.reduce((sum,c)=>sum+c.value,0);
+  if(s.cubes.filter(c=>c.value===10).length>1) throw Error('Gold cap failed');
+  for(const c of s.cubes.slice()){
+    const a={x:0,y:Math.floor(c.y)},b={x:s.w,y:a.y};
+    sweep(s,a,b,0,0,()=>{});sweep(s,b,a,0,0,()=>{});
+    if(s.cubes.filter(q=>q.value===10).length>1) throw Error('Gold replacement cap failed');
+  }
+  if(s.coins!==total) throw Error('Drag scoring failed');
+  console.info('Click, drag, placement and gold checks passed');
+}
+</script>
+</body>
+</html>
