@@ -62,222 +62,6 @@ const random = (a,b)=>a+Math.random()*(b-a);
 const clamp = t=>Math.max(0,Math.min(1,t));
 const smooth = t=>t*t*(3-2*t);
 
-// Sound: drop your own .mp3 files into the sounds/ folder next to this file.
-// Missing files are skipped silently, so the game runs fine before you add them.
-const SFX={ // volumes are 0-1; jitter adds pitch variety; pace spaces rapid triggers (ms)
-  click:{file:'click.mp3',volume:.9,jitter:.08,pace:55},    // a cube shatters
-  points:{file:'points.mp3',volume:.55,jitter:.06,pace:55}, // coins are awarded
-  countdown:{file:'countdownfx.mp3',volume:.7},             // the event countdown ticks
-  legendary:{file:'legendarycube.mp3',volume:.85},          // a gold cube spawns
-  event:{file:'eventsfx.mp3',volume:.8}                     // an event starts
-};
-// Soundtrack: loops forever, fading out before each seam and back in after it.
-const MUSIC={file:'soundtrack.mp3',volume:.45,fadeIn:1500,fadeOut:2000};
-const music=new Audio('sounds/'+MUSIC.file);
-music.loop=true;music.preload='auto';music.volume=0;
-setInterval(()=>{
-  if(music.paused || music.error || !music.duration) return;
-  const t=music.currentTime,d=music.duration;
-  music.volume=MUSIC.volume*Math.min(1,t*1000/MUSIC.fadeIn)*clamp((d-t)*1000/MUSIC.fadeOut);
-},200);
-// One independent voice per trigger, so sounds never cut each other off; when
-// pops come faster than pace, triggers queue evenly instead of being dropped.
-const ac=(window.AudioContext||window.webkitAudioContext)?new (window.AudioContext||window.webkitAudioContext)():null;
-const buffers={},voices={},domPool={};
-let useDom=!ac,settled=0,ready=0;
-const total=Object.keys(SFX).length,master=ac?ac.createDynamicsCompressor():null;
-// The soundtrack stays a plain <audio> element: routing it through the graph
-// silences it on file:// pages and some mobile browsers.
-if(master){
-  master.threshold.value=-6;master.knee.value=6;master.ratio.value=4;
-  master.attack.value=.003;master.release.value=.25;
-  master.connect(ac.destination);
-}
-// Every effect plus the music counts toward the loading screen.
-const ASSETS=total+1;
-const markAsset=()=>ready++;
-const dead={};
-function buildDom(){
-  for(const key in SFX){
-    const list=[];
-    for(let i=0;i<3;i++){
-      const a=new Audio('sounds/'+SFX[key].file);
-      a.preload='auto';
-      list.push(a);
-    }
-    list[0].addEventListener('canplaythrough',markAsset,{once:true});
-    list[0].addEventListener('error',markAsset,{once:true});
-    domPool[key]=list;
-  }
-}
-if(useDom) buildDom();
-else for(const key in SFX){
-  fetch('sounds/'+SFX[key].file)
-    .then(r=>r.ok?r.arrayBuffer():Promise.reject())
-    .then(raw=>ac.decodeAudioData(raw))
-    .then(buffer=>{buffers[key]=buffer;markAsset();})
-    .catch(()=>{dead[key]=true;})
-    .finally(()=>{
-      if(++settled<total) return;
-      if(!Object.keys(buffers).length){useDom=true;buildDom();}
-      else for(const key in dead) markAsset();
-    });
-}
-music.addEventListener('canplaythrough',markAsset,{once:true});
-music.addEventListener('error',markAsset,{once:true});
-// Never let a stalled resource hold the loading screen hostage.
-setTimeout(()=>{ready=Math.max(ready,ASSETS);},15000);
-function sfx(key){
-  const sound=SFX[key];
-  if(useDom){ // no WebAudio or no fetch access (file://): cycle pooled elements
-    if(!domPool[key]) return;
-    const now=performance.now();
-    if(now-(voices[key]||0)<(sound.pace||45)) return;
-    voices[key]=now;
-    const a=domPool[key].find(x=>x.paused)||domPool[key][0];
-    a.volume=sound.volume;
-    a.playbackRate=sound.jitter?1+(Math.random()*2-1)*sound.jitter:1;
-    a.currentTime=0;
-    a.play().catch(()=>{});
-    return;
-  }
-  const buffer=buffers[key];
-  if(!buffer) return;
-  if(ac.state!=='running'){ac.resume().then(()=>sfx(key)).catch(()=>{});return;}
-  const now=ac.currentTime,at=Math.max(now,voices[key]||0);
-  if(at-now>.2) return; // keep the queue short during long sweeps
-  voices[key]=at+(sound.pace||45)/1000;
-  const source=ac.createBufferSource();
-  source.buffer=buffer;
-  source.playbackRate.value=sound.jitter?1+(Math.random()*2-1)*sound.jitter:1;
-  const gain=ac.createGain();
-  gain.gain.value=sound.volume;
-  source.connect(gain).connect(master);
-  source.start(at);
-}
-// Sound can only start by itself where the browser allows autoplay, so the
-// soundtrack keeps trying at startup and every couple of seconds and begins
-// the instant it is permitted — a click is only the fallback, never required.
-const tryMusic=()=>{if(!music.error && music.paused) music.play().catch(()=>{});};
-tryMusic();
-setInterval(tryMusic,2000);
-window.addEventListener('pointerdown',()=>{ac?.resume?.();tryMusic();},{passive:true});
-window.addEventListener('keydown',tryMusic);
-
-// Persistence: the whole run — score, cube field, event timer — is written to
-// a cookie every second and again whenever the tab hides or closes, so a
-// crash, outage or accidental tab-out never costs more than a second of
-// progress. localStorage keeps a mirror for browsers that refuse cookies on
-// local pages; either store is accepted on load, and a corrupt or missing
-// save just starts a fresh game.
-const SAVE_KEY='cubemania-save',SAVE_MAX_AGE=34560000; // ~400 days
-let save=null;
-function packSave(){
-  const all=game.cubes.concat(game.spare);
-  // Spare slots carry no traits until promoted, so they pack as x.y.0.0.0.
-  const cubes=all.map(c=>Math.round(c.x)+'.'+Math.round(c.y)+'.'+(c.value||0)+'.'
-    +Math.round((c.size||0)*100)+'.'+Math.round((c.phase||0)*1000)).join('|');
-  const e=event.phase==='on'
-    ?'2.'+event.ei+'.'+boost[EVENTS[event.ei].key]+'.'+Math.round(event.left)+'.'+Math.round(event.total)
-    :(event.phase==='count'?1:0)+'.-1.0.'+Math.round(event.left)+'.0';
-  return ['1',String(Math.max(0,Math.floor(game.coins))),game.w+'.'+game.h,cubes,e].join('~');
-}
-function writeSave(){
-  const data=packSave();
-  try{document.cookie=SAVE_KEY+'='+data+';max-age='+SAVE_MAX_AGE+';samesite=lax';}catch(e){}
-  try{localStorage.setItem(SAVE_KEY,data);}catch(e){}
-}
-function parseSave(str){
-  try{
-    const [ver,coins,dims,list,ev]=str.split('~');
-    const [w,h]=dims.split('.').map(Number),coinsN=+coins;
-    if(ver!=='1'||!(coinsN>=0)||!(w>=120)||!(h>=120)) return null;
-    const cubes=list.split('|').map(s=>{
-      const [x,y,v,sz,ph]=s.split('.').map(Number);
-      if(!(x>=0&&y>=0&&v>=0&&v<=10)) return null;
-      // 0 marks a traitless spare; real cubes must carry valid traits.
-      if(v>0&&!(sz>=50&&sz<=130&&ph>=0&&ph<=6300)) return null;
-      return {x,y,value:v,size:sz/100,phase:ph/1000};
-    });
-    if(!cubes.length||cubes.some(q=>!q)) return null;
-    const [phase,k,v,left,total]=ev.split('.').map(Number);
-    if(!(phase>=0&&phase<=2&&left>=0)) return null;
-    return {coins:coinsN,w,h,cubes:cubes.slice(0,CUBE_COUNT),spare:cubes.slice(CUBE_COUNT),
-      event:{phase,k,v,left,total}};
-  }catch(e){return null;}
-}
-function readSave(){
-  try{
-    const m=document.cookie.match(/(?:^|;\s*)cubemania-save=([^;]*)/);
-    if(m){const s=parseSave(m[1]);if(s)return s;}
-  }catch(e){}
-  try{const s=parseSave(localStorage.getItem(SAVE_KEY));if(s)return s;}catch(e){}
-  return null;
-}
-save=readSave();
-setInterval(()=>{if(game&&!loader)writeSave();},1000);
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&game&&!loader)writeSave();});
-window.addEventListener('pagehide',()=>{if(game&&!loader)writeSave();});
-window.addEventListener('beforeunload',()=>{if(game&&!loader)writeSave();});
-
-// Loading: the terrain stays empty while the sounds preload; a big white cube
-// rises from the ground as the progress bar, then fades out while the counter
-// fades in and the cubes pop up one by one in random order.
-const LOADER_MIN=1200,LOADER_FADE=600,LOADER_STAGGER=1400,LOADER_DELAY=1000;
-let loader={start:performance.now(),disp:0,doneAt:0,spawned:false};
-const loaderCube={x:0,y:0,size:2.6};
-let counterAlpha=0;
-function spawnAll(now){
-  game=layout(innerWidth/innerHeight,CUBE_COUNT,null,now);
-  if(save){
-    // Bring back the saved run: score, traits and positions (scaled into the
-    // current viewport when the window changed since the save). Saved spots
-    // that no longer fit the layout keep their fresh random one instead.
-    const all=game.cubes.concat(game.spare),saved=[...save.cubes,...save.spare];
-    const sx=game.w/save.w,sy=game.h/save.h;
-    for(let i=0;i<all.length;i++){
-      const c=all[i],q=saved[i];
-      if(q){
-        const p={x:Math.round(q.x*sx),y:Math.round(q.y*sy)};
-        if(inside(p,game.w,game.h)&&all.every(r=>r===c||separated(p,r))){c.x=p.x;c.y=p.y;}
-        if(q.value){c.value=q.value;c.size=q.size;c.phase=q.phase;}
-      }
-      c.born=now+LOADER_DELAY+250+Math.random()*LOADER_STAGGER;c.grow=GROW_MS;
-    }
-    game.coins=save.coins;
-    const ev=save.event;
-    if(ev.phase===2&&ev.k>=0&&ev.k<EVENTS.length&&ev.v>0){
-      boost={...calm,[EVENTS[ev.k].key]:ev.v};
-      event={phase:'on',left:ev.left,total:ev.total,ei:ev.k,
-        text:EVENTS[ev.k].name+ev.v+EVENTS[ev.k].unit};
-    }else if(ev.phase===1) event={phase:'count',left:ev.left};
-    else event={phase:'wait',left:ev.left};
-  }else for(const c of game.cubes){
-    c.born=now+LOADER_DELAY+250+Math.random()*LOADER_STAGGER;c.grow=GROW_MS;
-  }
-  terrain();
-  pieces=[];rewards=[];
-}
-function drawLoader(now){
-  if(loader.doneAt){
-    counterAlpha=Math.min(1,(now-loader.doneAt)/LOADER_FADE);
-    if(!loader.spawned && counterAlpha>=.35){loader.spawned=true;spawnAll(now);}
-    if(counterAlpha>=1){loader=null;counterAlpha=1;return;}
-  }else{
-    const target=Math.min(ready/ASSETS,(now-loader.start)/LOADER_MIN);
-    loader.disp=Math.min(1,loader.disp+(target-loader.disp)*.12);
-    if(target>=1 && loader.disp>=.995){loader.doneAt=now;tryMusic();}
-    counterAlpha=0;
-  }
-  const g=smooth(clamp(loader.disp))*loaderCube.size;
-  loaderCube.x=game.w/2;
-  loaderCube.y=game.h/2-rise*loaderCube.size/2;
-  ctx.globalAlpha=1-counterAlpha;
-  shadow(loaderCube,g);
-  drawCube(loaderCube.x,floorY(loaderCube),loaderCube.size,g,1);
-  ctx.globalAlpha=1;
-}
-
 // Project a unit cube with the original camera, at 24 low-resolution pixels per unit.
 const camera = new THREE.OrthographicCamera(-7.5,7.5,7.5,-7.5,0.1,100);
 camera.position.set(8,7.5,10);
@@ -290,21 +74,9 @@ function project(x,y,z){
 const rise = -project(0,1,0)[1];
 const tilt = Math.sqrt(1-(rise/24)**2);
 const base = [[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]].map(([x,z])=>project(x,0,z));
-// Abbreviate big scores: 1000 and 5000 stay raw, then 10k, 10.1k, 200.3k, 1m,
-// up through qa (quadrillion) and qi (quintillion).
-const SUFFIX=['','k','m','b','t','qa','qi'];
-function abbrev(n){
-  if(n<10000) return String(Math.floor(n));
-  let i=Math.min(Math.floor(Math.log10(n)/3),SUFFIX.length-1),v=n/10**(3*i);
-  if(v>=999.95 && i<SUFFIX.length-1){i++;v/=1000;}
-  return v.toFixed(1).replace(/\.0$/,'')+SUFFIX[i];
-}
 function counter(){
-  if(counterAlpha<=0) return;
-  const sprite=words(abbrev(game.coins));
-  ctx.globalAlpha=counterAlpha;
-  ctx.drawImage(sprite,Math.round((canvas.width-sprite.width)/2),Math.round(game.h*.042));
-  ctx.globalAlpha=1;
+  const sprite=textSprite(String(game.coins),textPx(.044),'#fff');
+  ctx.drawImage(sprite,Math.round(canvas.width/2-sprite.width/2),15);
 }
 
 // Screen-space bounds include the entire projected solid, not just its base.
@@ -374,9 +146,7 @@ function replace(state,index,now){
     state.spare[n]=old;
   }
   const speed=1+boost.spawn/100;
-  const fresh=spawnTraits(state.cubes);
-  state.cubes[index]={x:next.x,y:next.y,...fresh,born:now+RESPAWN_MS/speed,grow:GROW_MS/speed};
-  if(fresh.value===10) sfx('legendary');
+  state.cubes[index]={x:next.x,y:next.y,...spawnTraits(state.cubes),born:now+RESPAWN_MS/speed,grow:GROW_MS/speed};
   state.coins+=old.value*boost.points;
   return old;
 }
@@ -598,12 +368,14 @@ function aura(c,now,t){
 }
 function reward(p,now){
   const f=clamp((now-p.born)/850);
-  const sprite=textSprite('+'+abbrev(p.points),textPx(.026),p.value===10?'#fff78d':'#fff');
+  const sprite=textSprite('+'+p.points,textPx(.026),p.value===10?'#fff78d':'#fff');
   const x=Math.round(p.x-sprite.width/2),y=Math.max(3,Math.round(p.y-6-26*(1-(1-f)**2)));
   ctx.globalAlpha=clamp((1-f)*4);
   ctx.drawImage(sprite,x,y);
   ctx.globalAlpha=1;
 }
+
+// Events: wait, count down, then run.
 // Silkscreen text: every string is drawn once into a sprite with the font's
 // anti-aliasing thresholded away, so glyphs stay razor-crisp pixels at any
 // canvas scale, with a small baked-in drop shadow. Sizes are multiples of 8
@@ -636,60 +408,50 @@ function textSprite(text,px,color){
   return sprite;
 }
 function words(text){
-  return textSprite(text,textPx(.044),'#fff');
+  return textSprite(text,textPx(.022),'#fff');
 }
 // Rebuild every sprite once the font finishes loading (the data-URI face is
-// usually ready before the loading screen ends, but never rely on it).
+// usually ready instantly, but never rely on it).
 if(document.fonts&&document.fonts.load){
   document.fonts.load('16px Silkscreen').then(()=>{
     textCache.clear();
-    if(game&&!loader){dirty=true;schedule();}
+    if(game){dirty=true;schedule();}
   }).catch(()=>{});
 }
 const step=(min,max,by)=>min+by*Math.floor(Math.random()*((max-min)/by+1));
 let event={phase:'wait',left:random(...EVENT_GAP)};
 function updateEvent(dt){
-  if(loader) return; // the event clock starts once the loading screen is gone
   event.left-=dt;
-  if(event.phase==='count' && event.left>0){
-    const tick=Math.ceil(event.left/1000);
-    if(tick!==event.tick){event.tick=tick;sfx('countdown');}
-  }
   if(event.left>0) return;
   if(event.phase==='wait') event={phase:'count',left:COUNTDOWN_MS};
   else if(event.phase==='count'){
-    const i=Math.floor(Math.random()*EVENTS.length),e=EVENTS[i];
+    const e=EVENTS[Math.floor(Math.random()*EVENTS.length)];
     const value=step(e.min,e.max,e.step),total=random(...EVENT_MS);
     boost={...calm,[e.key]:value};
-    event={phase:'on',left:total,total,ei:i,text:e.name+value+e.unit};
-    sfx('event');
+    event={phase:'on',left:total,total,label:words(e.name+value+e.unit)};
   } else {
     boost={...calm};
     event={phase:'wait',left:random(...EVENT_GAP)};
   }
 }
 function drawEvent(){
-  if(loader) return;
   const {w,h}=game;
   if(event.phase==='count'){
     const sprite=words(String(Math.ceil(event.left/1000)));
-    ctx.drawImage(sprite,Math.round((w-sprite.width)/2),Math.round(h/2-sprite.height/2));
+    ctx.drawImage(sprite,Math.round((w-sprite.width)/2),Math.round(h/2-3));
   }
   if(event.phase!=='on') return;
-  // Pop in at the center at native size — the same crisp 1:1 scale as the
-  // counter — hold, then glide above the timer in the bottom-left corner.
-  const age=event.total-event.left,label=textSprite(event.text,textPx(.044),'#fff');
-  const pop=clamp(age/300),move=smooth(clamp((age-1600)/500));
-  const timer=words('0:00');
-  const timerY=h-8-timer.height;
-  const x=Math.round((w-label.width)/2*(1-move)+8*move);
-  const y=Math.round(((h-label.height)/2-4*(1-pop))*(1-move)+(timerY-4-label.height)*move);
-  ctx.globalAlpha=move?1:pop;
-  ctx.drawImage(label,x,y);
-  ctx.globalAlpha=1;
+  // Pop in at the center, hold, then glide to the bottom-left corner.
+  const age=event.total-event.left,label=event.label;
+  const big=Math.max(1,Math.min(3,Math.floor((w-12)/label.width)));
+  const pop=smooth(clamp(age/200)),move=smooth(clamp((age-1400)/500));
+  const scale=(big*pop)*(1-move)+move;
+  const x=(w-label.width*scale)/2*(1-move)+8*move;
+  const y=(h-label.height*scale)/2*(1-move)+(h-26)*move;
+  ctx.drawImage(label,Math.round(x),Math.round(y),Math.round(label.width*scale),Math.round(label.height*scale));
   if(move===1){
     const t=Math.ceil(event.left/1000);
-    ctx.drawImage(words(Math.floor(t/60)+':'+String(t%60).padStart(2,'0')),8,timerY);
+    ctx.drawImage(words(Math.floor(t/60)+':'+String(t%60).padStart(2,'0')),8,h-15);
   }
 }
 
@@ -722,7 +484,6 @@ function draw(now){
     if(t===1) solid(c);
     else if(t>0){shadow(c,t*c.size);drawCube(c.x,floorY(c),c.size,t*c.size,c.value);}
   }
-  if(loader){drawLoader(now);growing=true;}
   rewards=rewards.filter(p=>now-p.born<850);
   for(const p of rewards) reward(p,now);
   counter();
@@ -733,7 +494,7 @@ function draw(now){
 function resize(){
   if(!innerWidth || !innerHeight) return;
   const now=performance.now();
-  game=layout(innerWidth/innerHeight,loader&&!loader.spawned?0:CUBE_COUNT,game,now);
+  game=layout(innerWidth/innerHeight,CUBE_COUNT,game,now);
   pieces=[];rewards=[];strokes.clear();dirty=idle=false;
   terrain();ctx.imageSmoothingEnabled=false;
   cancelAnimationFrame(frame);draw(now);
@@ -748,7 +509,6 @@ function sweep(state,a,b,time,now,onHit){
   }
 }
 function pop(c,time,now){
-  sfx('click');sfx('points');
   shatter(c,time,now);
   if(pieces.length>72) pieces.splice(0,pieces.length-72);
   dirty=true;schedule();
