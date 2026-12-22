@@ -9,7 +9,7 @@
 // that stacks every defeat) -> idle. No boss, no fight music, no problem.
 (function(){
 'use strict';
-const HP=500,SIZE=4.4,COUNT_MS=3000,DROP_MS=850,RING_MS=900,SHAKE_MS=700,SHATTER_MS=1100;
+const HP=1000,SIZE=4.4,COUNT_MS=3000,DROP_MS=850,RING_MS=900,SHAKE_MS=700,SHATTER_MS=1100;
 const DIRT_COUNT=46,DEBRIS_COUNT=90;
 // Left, right, top — the same flat shading as every cube, in boss black.
 const BODY=['#171a1f','#0d0f12','#252a32'];
@@ -78,9 +78,17 @@ function glow(){
   g.fillRect(-170,-170,340,340);
   return glowSprite;
 }
-function aura(now,x,y,t){
+// Middle of the cube as drawn: the center of the box around all face points.
+// (x,y) in faces() is not the middle of the cube, so the aura can't use it.
+function center(polys){
+  const pts=polys.flat();
+  const xs=pts.map(p=>p.x??p[0]),ys=pts.map(p=>p.y??p[1]);
+  return {x:(Math.min(...xs)+Math.max(...xs))/2,y:(Math.min(...ys)+Math.max(...ys))/2};
+}
+function aura(now,polys,t){
+  const {x,y}=center(polys);
   const ctx=api.ctx,clock=now*.001;
-  const r=Math.round(SIZE*24*1.08);
+  const r=Math.round(SIZE*24*1.3);
   ctx.save();
   ctx.globalAlpha=t;
   ctx.translate(Math.round(x),Math.round(y));
@@ -88,8 +96,8 @@ function aura(now,x,y,t){
   ctx.restore();
   for(let i=0;i<16;i++){
     const f=(clock*.52+i*.618)%1,a=i*2.4+clock*.24;
-    const rr=SIZE*24*.78+SIZE*3.2*Math.sin(i*83);
-    const px=Math.round(x+rr*Math.cos(a)),py=Math.round(y+rr*.62*Math.sin(a)+8-SIZE*5*f);
+    const rr=SIZE*23+SIZE*2*Math.sin(i*83);
+    const px=Math.round(x+rr*Math.cos(a)),py=Math.round(y+rr*Math.sin(a)+SIZE*(2.5-5*f));
     const pulse=Math.sin(f*Math.PI);
     ctx.globalAlpha=t*Math.min(1,pulse*1.8);
     ctx.fillStyle='#101318';
@@ -116,15 +124,15 @@ function drop(now,bx,by){
   ctx.globalAlpha=.3+.45*near;
   api.polygon(api.footprint(bx+z*.06,by,SIZE*(.7+.3*near)),'#4f944c',ctx);
   ctx.globalAlpha=1;
-  aura(now,bx,by-z,.25+.6*near);
   const polys=api.faces(bx,by-z,SIZE,SIZE);
+  aura(now,polys,.25+.6*near);
   polys.forEach((face,i)=>api.polygon(face,BODY[i],ctx));
 }
 function body(now,bx,by){
   const ctx=api.ctx;
   api.polygon(api.footprint(bx,by,SIZE*1.03),'#4f944c',ctx);
-  aura(now,bx,by,1);
   const polys=api.faces(bx,by,SIZE,SIZE);
+  aura(now,polys,1);
   polys.forEach((face,i)=>api.polygon(face,BODY[i],ctx));
   if(hp<HP) api.drawCracks(polys,Math.min(9,Math.floor((1-hp/HP)*10)),ctx);
 }
