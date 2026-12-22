@@ -9,7 +9,7 @@
 // that stacks every defeat) -> idle. No boss, no fight music, no problem.
 (function(){
 'use strict';
-const HP=500,SIZE=6.6,COUNT_MS=3000,DROP_MS=850,RING_MS=900,SHAKE_MS=700,SHATTER_MS=1100;
+const HP=500,SIZE=4.4,COUNT_MS=3000,DROP_MS=850,RING_MS=900,SHAKE_MS=700,SHATTER_MS=1100;
 const DIRT_COUNT=46,DEBRIS_COUNT=90;
 // Left, right, top — the same flat shading as every cube, in boss black.
 const BODY=['#171a1f','#0d0f12','#252a32'];
@@ -35,28 +35,34 @@ function die(now){
   api.respawnCubes(now);
   api.schedule();
 }
+// The boss anchors to the middle of the terrain, sitting low enough that its
+// top face and glow stay clear of the points counter at the top of the screen.
+function spot(){
+  const d=api.dims();
+  return {x:d.w/2,y:d.h*.58};
+}
 // Terrain chunks kicked up by the impact (value 11 -> dirt colors in index).
 function dirt(now){
-  const {w,h}=api.dims(),bx=w/2,by=h/2;
+  const {x:bx,y:by}=spot();
   for(let i=0;i<DIRT_COUNT;i++){
-    const a=api.random(0,Math.PI*2),r=api.random(40,150);
-    api.pushPiece({x:bx+api.random(-34,34),y:by+api.random(-16,16),value:11,
+    const a=api.random(0,Math.PI*2),r=api.random(SIZE*9,SIZE*34);
+    api.pushPiece({x:bx+api.random(-SIZE*7.7,SIZE*7.7),y:by+api.random(-SIZE*3.6,SIZE*3.6),value:11,
       dx:Math.cos(a)*r,dy:Math.sin(a)*r*api.tilt(),z:api.random(6,90),
       arc:api.random(8,18),size:api.random(.16,.4),born:now,life:api.random(400,700)});
   }
 }
 // The boss body bursting apart (value 12 -> boss colors in index).
 function debris(now){
-  const {w,h}=api.dims(),bx=w/2,by=h/2;
+  const {x:bx,y:by}=spot();
   for(let i=0;i<DEBRIS_COUNT;i++){
-    const a=i/DEBRIS_COUNT*Math.PI*2+api.random(-.25,.25),r=api.random(60,200);
-    api.pushPiece({x:bx+api.random(-56,56),y:by+api.random(-26,26),value:12,
+    const a=i/DEBRIS_COUNT*Math.PI*2+api.random(-.25,.25),r=api.random(SIZE*13,SIZE*45);
+    api.pushPiece({x:bx+api.random(-SIZE*12.7,SIZE*12.7),y:by+api.random(-SIZE*6,SIZE*6),value:12,
       dx:Math.cos(a)*r,dy:Math.sin(a)*r*api.tilt(),z:api.random(10,150),
       arc:api.random(8,22),size:api.random(.14,.34),born:now,life:api.random(450,850)});
   }
 }
-// The legendary cube's aura, rebuilt in boss black: rotating radial glow with
-// the same 16-point star flare, plus orbiting dark motes with cross-sparks.
+// The legendary cube's aura, rebuilt in boss black: a soft radial glow plus
+// orbiting dark motes with cross-sparks — no star flare, just the shadow dome.
 let glowSprite=null;
 function glow(){
   if(glowSprite) return glowSprite;
@@ -65,35 +71,25 @@ function glow(){
   const g=glowSprite.getContext('2d');
   g.translate(170,170);
   const glow=g.createRadialGradient(0,0,0,0,0,168);
-  glow.addColorStop(0,'rgba(8,10,13,.92)');
-  glow.addColorStop(.4,'rgba(8,10,13,.55)');
+  glow.addColorStop(0,'rgba(8,10,13,.95)');
+  glow.addColorStop(.45,'rgba(8,10,13,.6)');
   glow.addColorStop(1,'rgba(8,10,13,0)');
   g.fillStyle=glow;
   g.fillRect(-170,-170,340,340);
-  const light=g.createRadialGradient(0,0,20,0,0,160);
-  light.addColorStop(0,'#1d222b');light.addColorStop(.5,'rgba(20,24,30,.5)');light.addColorStop(1,'rgba(16,19,24,0)');
-  g.fillStyle=light;g.beginPath();
-  for(let i=0;i<16;i++){
-    const a=i*Math.PI/8,r=i%2?118:160;
-    g.moveTo(0,0);
-    for(const d of [-.092,.092]) g.lineTo(r*Math.cos(a+d),r*Math.sin(a+d));
-    g.closePath();
-  }
-  g.fill();
   return glowSprite;
 }
 function aura(now,x,y,t){
   const ctx=api.ctx,clock=now*.001;
+  const r=Math.round(SIZE*24*1.08);
   ctx.save();
   ctx.globalAlpha=t;
   ctx.translate(Math.round(x),Math.round(y));
-  ctx.rotate(clock*.18);
-  ctx.drawImage(glow(),-165,-165,330,330);
+  ctx.drawImage(glow(),-r,-r,2*r,2*r);
   ctx.restore();
   for(let i=0;i<16;i++){
     const f=(clock*.52+i*.618)%1,a=i*2.4+clock*.24;
-    const r=104+14*Math.sin(i*83);
-    const px=Math.round(x+r*Math.cos(a)),py=Math.round(y+r*.62*Math.sin(a)+10-30*f);
+    const rr=SIZE*24*.78+SIZE*3.2*Math.sin(i*83);
+    const px=Math.round(x+rr*Math.cos(a)),py=Math.round(y+rr*.62*Math.sin(a)+8-SIZE*5*f);
     const pulse=Math.sin(f*Math.PI);
     ctx.globalAlpha=t*Math.min(1,pulse*1.8);
     ctx.fillStyle='#101318';
@@ -104,10 +100,10 @@ function aura(now,x,y,t){
   }
   ctx.globalAlpha=1;
 }
-function countdown(now,w,h){
+function countdown(now){
   const left=t0+COUNT_MS-now;
   if(left<=0) return;
-  const ctx=api.ctx;
+  const ctx=api.ctx,{w,h}=api.dims();
   ctx.font='16px '+api.FONT;
   ctx.textAlign='center';ctx.textBaseline='top';
   ctx.fillStyle='#fff';
@@ -141,7 +137,7 @@ function drawRings(now,bx,by){
   for(const o of [0,.14]){
     const q=t-o;
     if(q<=0||q>=1) continue;
-    const rx=q*300,ry=rx*api.tilt()*.8;
+    const rx=q*SIZE*56,ry=rx*api.tilt()*.8;
     ctx.globalAlpha=(1-q)*.65;
     ctx.strokeStyle='#f2efe4';
     ctx.beginPath();
@@ -157,7 +153,7 @@ window.BOSS={
   // Hit test against the boss body; consumes the contact when it lands.
   tapHit(x,y,time,now,force,reach){
     if(phase!=='fight'||!api) return false;
-    const {w,h}=api.dims(),bx=w/2,by=h/2;
+    const {x:bx,y:by}=spot();
     if(Math.abs(x-bx)>SIZE*13+reach||Math.abs(y-by)>SIZE*13+reach) return false;
     const hit=api.faces(bx,by,SIZE,SIZE).some(face=>{
       const [a,b]=api.span(face,y+.5);
@@ -186,9 +182,9 @@ window.BOSS={
   },
   draw(now){
     if(!api||phase==='idle'||phase==='dead') return;
-    const {w,h}=api.dims(),bx=w/2,by=h/2;
+    const {x:bx,y:by}=spot();
     drawRings(now,bx,by);
-    if(phase==='count') countdown(now,w,h);
+    if(phase==='count') countdown(now);
     else if(phase==='drop') drop(now,bx,by);
     else if(phase==='fight') body(now,bx,by);
   },
@@ -202,7 +198,8 @@ window.BOSS={
   active(){return phase!=='idle'&&phase!=='dead';},
   fighting(){return phase==='fight';},
   saveSafe(){return phase==='idle';},
-  groundBlock(){return phase==='fight'&&api?{x:api.dims().w/2,y:api.dims().h/2,size:SIZE}:null;},
+  groundBlock(){return phase==='fight'&&api?{...spot(),size:SIZE}:null;},
+  spot(){return api?spot():null;},
   pointsMult(){return 1+stacks*.1;},
   boostText(){return stacks>0?'+'+(stacks*10)+'%':null;},
   stacks(){return stacks;},

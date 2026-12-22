@@ -23,6 +23,9 @@ const CUBE_COUNT = 35; // 25–50
 const GROW_MS = 500, RESPAWN_MS = 900, SHRINK_MS = 420;
 // Random event times, in milliseconds.
 const EVENT_GAP=[20000,45000], COUNTDOWN_MS=5000, EVENT_MS=[20000,120000];
+// Boss fights pull boosts in fast: waits collapse to this short gap while the
+// boss is around, so the player keeps getting help against its 500 health.
+const BOSS_GAP=[6000,9000];
 const CURSOR_REACH=24; // extra click radius at +100%, in low-res pixels
 // Mining: a cube takes a rarity-based number of hits to break — 3 for the
 // weakest tier, +2 per rarity up to 21 for gold. Deliberate clicks always
@@ -483,7 +486,7 @@ function respawnCubes(now){
 // tracked inside the boss module and stacks with every defeat.
 function awardBoss(now){
   game.coins+=5000;
-  rewards.push({x:game.w/2,y:game.h/2,value:0,points:5000,born:now});
+  rewards.push({x:BOSS.spot().x,y:BOSS.spot().y,value:0,points:5000,born:now});
   sfx('points');
 }
 
@@ -709,7 +712,7 @@ function shatter(c,time,now){
       z:rise*c.size*growth(c,time)*random(.28,.92),arc:random(6,14),size:c.size*random(.13,.23),born:now,life:random(365,500)});
   }
 }
-// Shared, fixed-size sprite cache: no per-frame gradients or ray rasterization.
+// Shared, fixed-size sprite cache: no per-frame gradients.
 const glows=new Map();
 function glowSprite(v){
   if(glows.has(v)) return glows.get(v);
@@ -723,18 +726,6 @@ function glowSprite(v){
   glow.addColorStop(1,gold?'#ffcb0000':tiers[v][0]+'00');
   g.fillStyle=glow;
   g.fillRect(-60,-60,120,120);
-  if(gold){
-    const light=g.createRadialGradient(0,0,10,0,0,58);
-    light.addColorStop(0,'#fffec5');light.addColorStop(.5,'#fff68099');light.addColorStop(1,'#fff27400');
-    g.fillStyle=light;g.beginPath();
-    for(let i=0;i<16;i++){
-      const a=i*Math.PI/8,r=i%2?43:58;
-      g.moveTo(0,0);
-      for(const d of [-.092,.092]) g.lineTo(r*Math.cos(a+d),r*Math.sin(a+d));
-      g.closePath();
-    }
-    g.fill();
-  }
   glows.set(v,sprite);
   return sprite;
 }
@@ -744,7 +735,6 @@ function aura(c,now,t){
   const r=gold?60:Math.round(30*c.size);
   ctx.save();ctx.globalAlpha=t;
   ctx.translate(Math.round(x),Math.round(y));
-  if(gold) ctx.rotate(clock*.18);
   ctx.drawImage(glowSprite(v),-r,-r,2*r,2*r);
   ctx.restore();
   const n=Math.min(particleBudget,gold?16:2*(v-5));
@@ -783,6 +773,7 @@ let event={phase:'wait',left:random(...EVENT_GAP)};
 function updateEvent(dt){
   if(loader) return; // the event clock starts once the loading screen is gone
   event.left-=dt;
+  if(event.phase==='wait' && BOSS.active() && event.left>BOSS_GAP[1]) event.left=random(...BOSS_GAP);
   if(event.phase==='count' && event.left>0){
     const tick=Math.ceil(event.left/1000);
     if(tick!==event.tick){event.tick=tick;sfx('countdown');}
@@ -797,7 +788,7 @@ function updateEvent(dt){
     sfx('event');
   } else {
     boost={...calm};
-    event={phase:'wait',left:random(...EVENT_GAP)};
+    event={phase:'wait',left:random(...(BOSS.active()?BOSS_GAP:EVENT_GAP))};
   }
 }
 function drawEvent(){
@@ -949,18 +940,18 @@ if(location.hash==='#test'){
   // Boss checks: forced spawn, field shrink, the drop, the 500-hit break and
   // the stacking reward — run twice so the +10% stacks are proven too.
   game=layout(innerWidth/innerHeight,CUBE_COUNT,game,performance.now());
-  const bx=game.w/2,by=game.h/2,coinsBefore=game.coins;
+  const spot=BOSS.spot(),coinsBefore=game.coins;
   BOSS.force(0);BOSS.update(0,3500);BOSS.update(0,4600);
   if(!BOSS.fighting()) throw Error('Boss drop failed');
   if(!game.cubes.every(c=>c.dying)) throw Error('Boss shrink failed');
-  if(BOSS.tapHit(bx-1,by+1,0,5000,true,0)!==true) throw Error('Boss hit failed');
+  if(BOSS.tapHit(spot.x-1,spot.y+1,0,5000,true,0)!==true) throw Error('Boss hit failed');
   let hits=1;
-  while(BOSS.fighting()&&hits<600){BOSS.tapHit(bx+1,by+1,0,5000+hits*10,true,0);hits++;}
+  while(BOSS.fighting()&&hits<600){BOSS.tapHit(spot.x+1,spot.y+1,0,5000+hits*10,true,0);hits++;}
   if(BOSS.fighting()||game.coins!==coinsBefore+5000||BOSS.stacks()!==1) throw Error('Boss break failed');
   if(game.cubes.some(c=>c.dying)) throw Error('Boss respawn failed');
   BOSS.force(0);BOSS.update(0,3500);BOSS.update(0,4600);
   hits=1;
-  while(BOSS.fighting()&&hits<600){BOSS.tapHit(bx+1,by+1,0,5000+hits*10,true,0);hits++;}
+  while(BOSS.fighting()&&hits<600){BOSS.tapHit(spot.x+1,spot.y+1,0,5000+hits*10,true,0);hits++;}
   if(BOSS.stacks()!==2||BOSS.pointsMult()!==1.2) throw Error('Boss stacking failed');
   BOSS.update(0,12000); // let the shatter window pass so the game is left idle
   console.info('Click, drag, placement, gold and boss checks passed');
