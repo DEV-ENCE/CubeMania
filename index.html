@@ -43,6 +43,56 @@ const tiers=[null,
  ['#c34ff1','#8d24ca','#f89dff',19],
  ['#ffcb17','#f19300','#fff588',7]
 ];
+
+// Lightweight Web Audio SFX (never touches <link rel="icon"> tags).
+const sfx = (() => {
+  let ctx = null, muted = false;
+  function ensure() {
+    if (muted) return null;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!ctx) ctx = new AC();
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    return ctx;
+  }
+  function pop(value) {
+    const c = ensure();
+    if (!c) return;
+    const now = c.currentTime;
+    const osc = c.createOscillator();
+    const gain = c.createGain();
+    osc.type = value === 10 ? 'triangle' : 'sine';
+    const base = 260 + value * 55;
+    osc.frequency.setValueAtTime(base, now);
+    osc.frequency.exponentialRampToValueAtTime(base * 1.65, now + 0.08);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(value === 10 ? 0.14 : 0.09, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + (value === 10 ? 0.28 : 0.11));
+    osc.connect(gain).connect(c.destination);
+    osc.start(now);
+    osc.stop(now + (value === 10 ? 0.3 : 0.12));
+  }
+  function chime(notes = [523.25, 659.25, 783.99]) {
+    const c = ensure();
+    if (!c) return;
+    const now = c.currentTime;
+    notes.forEach((freq, i) => {
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = 'triangle';
+      const t = now + i * 0.07;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.08, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.22);
+      osc.connect(gain).connect(c.destination);
+      osc.start(t);
+      osc.stop(t + 0.24);
+    });
+  }
+  return { unlock: ensure, pop, chime, setMuted: v => { muted = !!v; }, isMuted: () => muted };
+})();
+
 function roll(){
   let r=Math.random()*1000;
   for(let i=1;i<=10;i++) if((r-=tiers[i][3])<0) return i;
@@ -246,7 +296,6 @@ function terrain(){
 function paintGround(){
   const {w,h}=game;
   heights.set(natural);
-  // Level the surface under each footprint, blending back into the surrounding hill.
   for(const c of game.cubes){
     const cx=c.x,cy=floorY(c);
     const z=natural[Math.round(cy)*w+Math.round(cx)];
@@ -315,7 +364,6 @@ function shatter(c,time,now){
       z:rise*c.size*growth(c,time)*random(.28,.92),arc:random(6,14),size:c.size*random(.13,.23),born:now,life:random(365,500)});
   }
 }
-// Shared, fixed-size sprite cache: no per-frame gradients or ray rasterization.
 const glows=new Map();
 function glowSprite(v){
   if(glows.has(v)) return glows.get(v);
@@ -378,12 +426,6 @@ function reward(p,now){
   ctx.globalAlpha=1;
 }
 
-// Events: wait, count down, then run.
-// Silkscreen text: every string is drawn once into a sprite with the font's
-// anti-aliasing thresholded away, so glyphs stay razor-crisp pixels at any
-// canvas scale, with a small baked-in drop shadow. Sizes are multiples of 8
-// (the font's native pixel unit) and scale with the canvas height, so text
-// keeps its on-screen size and readability at every window size.
 const textCache=new Map();
 function textPx(k){
   return Math.max(8,Math.round(game.h*k/8)*8);
@@ -413,8 +455,6 @@ function textSprite(text,px,color){
 function words(text){
   return textSprite(text,textPx(.022),'#fff');
 }
-// Rebuild every sprite once the font finishes loading (the data-URI face is
-// usually ready instantly, but never rely on it).
 if(document.fonts&&document.fonts.load){
   document.fonts.load('16px Silkscreen').then(()=>{
     textCache.clear();
@@ -432,6 +472,7 @@ function updateEvent(dt){
     const value=step(e.min,e.max,e.step),total=random(...EVENT_MS);
     boost={...calm,[e.key]:value};
     event={phase:'on',left:total,total,label:words(e.name+value+e.unit)};
+    sfx.chime([523.25, 659.25, 783.99, 1046.5]);
   } else {
     boost={...calm};
     event={phase:'wait',left:random(...EVENT_GAP)};
@@ -444,7 +485,6 @@ function drawEvent(){
     ctx.drawImage(sprite,Math.round((w-sprite.width)/2),Math.round(h/2-3));
   }
   if(event.phase!=='on') return;
-  // Pop in at the center, hold, then glide to the bottom-left corner.
   const age=event.total-event.left,label=event.label;
   const big=Math.max(1,Math.min(3,Math.floor((w-12)/label.width)));
   const pop=smooth(clamp(age/200)),move=smooth(clamp((age-1400)/500));
@@ -502,7 +542,6 @@ function resize(){
   terrain();ctx.imageSmoothingEnabled=false;
   cancelAnimationFrame(frame);draw(now);
 }
-// Trace the visible pixels between samples, even when pointer events are sparse.
 function sweep(state,a,b,time,now,onHit){
   const dx=b.x-a.x,dy=b.y-a.y,n=Math.max(1,Math.abs(dx),Math.abs(dy));
   for(let i=1;i<=n;i++){
@@ -513,6 +552,7 @@ function sweep(state,a,b,time,now,onHit){
 }
 function pop(c,time,now){
   shatter(c,time,now);
+  sfx.pop(c.value);
   if(pieces.length>72) pieces.splice(0,pieces.length-72);
   dirty=true;schedule();
 }
@@ -525,6 +565,7 @@ function trace(e){
 }
 canvas.onpointerdown=e=>{
   if(e.button!==0 || !game) return;
+  sfx.unlock();
   canvas.setPointerCapture(e.pointerId);
   trace(e);
 };
@@ -542,7 +583,6 @@ canvas.onpointerup=e=>{
 canvas.onpointercancel=canvas.onlostpointercapture=e=>strokes.delete(e.pointerId);
 window.addEventListener('resize',resize);
 resize();
-// Optional in-browser regression checks, kept off the normal startup path.
 if(location.hash==='#test'){
   check();
   const s=layout(16/9,CUBE_COUNT,null,-500);
