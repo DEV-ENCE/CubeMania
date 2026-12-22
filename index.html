@@ -15,11 +15,12 @@ canvas{display:block;width:100%;height:100%;image-rendering:pixelated;touch-acti
 </head>
 <body>
 <canvas height="360"></canvas>
+<script src="boss.js"></script>
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
 
 const CUBE_COUNT = 35; // 25–50
-const GROW_MS = 500, RESPAWN_MS = 900;
+const GROW_MS = 500, RESPAWN_MS = 900, SHRINK_MS = 420;
 // Random event times, in milliseconds.
 const EVENT_GAP=[20000,45000], COUNTDOWN_MS=5000, EVENT_MS=[20000,120000];
 const CURSOR_REACH=24; // extra click radius at +100%, in low-res pixels
@@ -29,9 +30,9 @@ const CURSOR_REACH=24; // extra click radius at +100%, in low-res pixels
 const HIT_COOLDOWN=100; // ms between drag-mining hits on the same cube
 const CLICKS=[,3,5,7,9,11,13,15,17,19,21]; // hits to break, by rarity tier
 // Minecraft-style destroy stages: one fixed crack sheet, deepened over 10
-// stages and stamped identically on every cube. Cells are [x,y] on a 14x14
-// texture grid; each stage extends a few long, one-cell-wide arms outward
-// from the core toward the face edges, the way Minecraft's destroy stages grow.
+// stages and stamped identically on every cube. Cells are [x,y] on a 16x16
+// texture grid — Minecraft's destroy texture size — and each stage extends
+// the pattern outward from the core the way the destroy stages grow.
 const CRACK_STAGES=10,CRACK_GRID=16,CRACK_DARK='#26292e';
 const CRACK_SHEET=[
   [[6,6],[7,7]],
@@ -67,7 +68,9 @@ const tiers=[null,
  ['#6476ef','#4145bd','#9eb8ff',47],
  ['#ff4b66','#c51e49','#ff94a4',32],
  ['#c34ff1','#8d24ca','#f89dff',19],
- ['#ffcb17','#f19300','#fff588',7]
+ ['#ffcb17','#f19300','#fff588',7],
+ ['#8a6a44','#6d5233','#a3814f',0], // dirt — boss impact debris only
+ ['#171a1f','#0d0f12','#252a32',0]  // boss body debris only
 ];
 function roll(){
   let r=Math.random()*1000;
@@ -94,16 +97,24 @@ const smooth = t=>t*t*(3-2*t);
 // Sound: drop your own .mp3 files into the sounds/ folder next to this file.
 // Missing files are skipped silently, so the game runs fine before you add them.
 const SFX={ // volumes are 0-1; jitter adds pitch variety; pace spaces rapid triggers (ms)
-  click:{file:'click.mp3',volume:.9,jitter:.08,pace:55},    // a cube shatters
-  points:{file:'points.mp3',volume:.55,jitter:.06,pace:55}, // coins are awarded
+  click:{file:'click.mp3',volume:.9,jitter:.08,pace:55},    // a contact lands on a block
+  points:{file:'points.mp3',volume:.55,jitter:.06,pace:55}, // points are awarded
   countdown:{file:'countdownfx.mp3',volume:.7},             // the event countdown ticks
   legendary:{file:'legendarycube.mp3',volume:.85},          // a gold cube spawns
-  event:{file:'eventsfx.mp3',volume:.8}                     // an event starts
+  event:{file:'eventsfx.mp3',volume:.8},                    // an event starts
+  thump:{file:'thump.mp3',volume:1,jitter:.03},             // the boss lands
+  shatter:{file:'shatter.mp3',volume:.95}                   // the boss shatters
 };
 // Soundtrack: loops forever, fading out before each seam and back in after it.
 const MUSIC={file:'soundtrack.mp3',volume:.45,fadeIn:1500,fadeOut:2000};
 const music=new Audio('sounds/'+MUSIC.file);
 music.loop=true;music.preload='auto';music.volume=0;
+// The boss fight soundtrack: loops for as long as the boss is on the terrain,
+// then hands the music back to the main soundtrack on defeat.
+const BOSS_MUSIC={file:'boss.mp3',volume:.55};
+const bossMusic=new Audio('sounds/'+BOSS_MUSIC.file);
+bossMusic.loop=true;bossMusic.preload='auto';bossMusic.volume=0;
+let bossMusicOn=false;
 setInterval(()=>{
   if(music.paused || music.error || !music.duration) return;
   const t=music.currentTime,d=music.duration;
@@ -122,8 +133,8 @@ if(master){
   master.attack.value=.003;master.release.value=.25;
   master.connect(ac.destination);
 }
-// Every effect plus the music counts toward the loading screen.
-const ASSETS=total+1;
+// Every effect plus both soundtracks counts toward the loading screen.
+const ASSETS=total+2;
 const markAsset=()=>ready++;
 const dead={};
 function buildDom(){
@@ -154,6 +165,8 @@ else for(const key in SFX){
 }
 music.addEventListener('canplaythrough',markAsset,{once:true});
 music.addEventListener('error',markAsset,{once:true});
+bossMusic.addEventListener('canplaythrough',markAsset,{once:true});
+bossMusic.addEventListener('error',markAsset,{once:true});
 // Never let a stalled resource hold the loading screen hostage.
 setTimeout(()=>{ready=Math.max(ready,ASSETS);},15000);
 function sfx(key){
@@ -187,7 +200,15 @@ function sfx(key){
 // Sound can only start by itself where the browser allows autoplay, so the
 // soundtrack keeps trying at startup and every couple of seconds and begins
 // the instant it is permitted — a click is only the fallback, never required.
-const tryMusic=()=>{if(!music.error && music.paused) music.play().catch(()=>{});};
+const tryMusic=()=>{if(!bossMusicOn && !music.error && music.paused) music.play().catch(()=>{});};
+// Boss fights take over the speakers: the soundtrack steps aside for boss.mp3,
+// and on defeat tryMusic brings the soundtrack's own fade-in back.
+function bossMusicSwitch(on){
+  if(on===bossMusicOn) return;
+  bossMusicOn=on;
+  if(on){bossMusic.volume=BOSS_MUSIC.volume;bossMusic.play().catch(()=>{});music.pause();}
+  else{bossMusic.pause();bossMusic.currentTime=0;tryMusic();}
+}
 tryMusic();
 setInterval(tryMusic,2000);
 window.addEventListener('pointerdown',()=>{ac?.resume?.();tryMusic();},{passive:true});
@@ -209,18 +230,23 @@ function packSave(){
   const e=event.phase==='on'
     ?'2.'+event.ei+'.'+boost[EVENTS[event.ei].key]+'.'+Math.round(event.left)+'.'+Math.round(event.total)
     :(event.phase==='count'?1:0)+'.-1.0.'+Math.round(event.left)+'.0';
-  return ['1',String(Math.max(0,Math.floor(game.coins))),game.w+'.'+game.h,cubes,e].join('~');
+  // Version 2 appends the permanent boss point stacks; version 1 saves (from
+  // before the boss existed) still load, restoring as zero stacks.
+  return ['2',String(Math.max(0,Math.floor(game.coins))),game.w+'.'+game.h,cubes,e,
+    String(Math.max(0,BOSS.stacks()))].join('~');
 }
 function writeSave(){
+  if(!BOSS.saveSafe()) return; // the boss sequence is never saved mid-fight
   const data=packSave();
   try{document.cookie=SAVE_KEY+'='+data+';max-age='+SAVE_MAX_AGE+';samesite=lax';}catch(e){}
   try{localStorage.setItem(SAVE_KEY,data);}catch(e){}
 }
 function parseSave(str){
   try{
-    const [ver,coins,dims,list,ev]=str.split('~');
-    const [w,h]=dims.split('.').map(Number),coinsN=+coins;
-    if(ver!=='1'||!(coinsN>=0)||!(w>=120)||!(h>=120)) return null;
+    const [ver,coins,dims,list,ev,stacks]=str.split('~');
+    const [w,h]=dims.split('.').map(Number),coinsN=+coins,
+      stacksN=ver==='2'?Math.max(0,+stacks||0):0;
+    if(!(ver==='1'||ver==='2')||!(coinsN>=0)||!(w>=120)||!(h>=120)) return null;
     const cubes=list.split('|').map(s=>{
       const [x,y,v,sz,ph]=s.split('.').map(Number);
       if(!(x>=0&&y>=0&&v>=0&&v<=10)) return null;
@@ -232,7 +258,7 @@ function parseSave(str){
     const [phase,k,v,left,total]=ev.split('.').map(Number);
     if(!(phase>=0&&phase<=2&&left>=0)) return null;
     return {coins:coinsN,w,h,cubes:cubes.slice(0,CUBE_COUNT),spare:cubes.slice(CUBE_COUNT),
-      event:{phase,k,v,left,total}};
+      event:{phase,k,v,left,total},stacks:stacksN};
   }catch(e){return null;}
 }
 function readSave(){
@@ -287,6 +313,7 @@ function spawnAll(now){
       c.born=now+LOADER_DELAY+250+Math.random()*LOADER_STAGGER;c.grow=GROW_MS;
     }
     game.coins=save.coins;
+    BOSS.setStacks(save.stacks||0);
     const ev=save.event;
     if(ev.phase===2&&ev.k>=0&&ev.k<EVENTS.length&&ev.v>0){
       boost={...calm,[EVENTS[ev.k].key]:ev.v};
@@ -348,7 +375,15 @@ function counter(){
   ctx.font='16px '+FONT;
   ctx.textAlign='center';ctx.textBaseline='top';
   ctx.fillStyle='#fff';
-  ctx.fillText(abbrev(game.coins),Math.round(canvas.width/2),14);
+  const coins=abbrev(game.coins),coinsWidth=ctx.measureText(coins).width;
+  ctx.fillText(coins,Math.round(canvas.width/2),14);
+  // The permanent boss reward, tucked into the counter's bottom-right corner.
+  const bt=BOSS.boostText();
+  if(bt){
+    ctx.font='8px '+FONT;
+    ctx.textAlign='left';
+    ctx.fillText(bt,Math.round(canvas.width/2+coinsWidth/2)+3,30);
+  }
   ctx.globalAlpha=1;
 }
 
@@ -422,8 +457,34 @@ function replace(state,index,now){
   const fresh=spawnTraits(state.cubes);
   state.cubes[index]={x:next.x,y:next.y,...fresh,born:now+RESPAWN_MS/speed,grow:GROW_MS/speed};
   if(fresh.value===10) sfx('legendary');
-  state.coins+=old.value*boost.points;
+  state.coins+=old.value*boost.points*BOSS.pointsMult();
+  BOSS.roll(now); // 1 in 10,000 broken blocks wakes the boss
   return old;
+}
+// The boss clears the field: everything still standing shrinks away, and after
+// the fight the same slots repopulate with fresh cubes, spawning as normally.
+function shrinkCubes(now){
+  for(const c of game.cubes){
+    c.dying=true;
+    c.shrinkAt=now+random(0,180);
+    solids.delete(c);
+  }
+  schedule();
+}
+function respawnCubes(now){
+  for(const c of game.cubes){
+    delete c.dying;delete c.shrinkAt;delete c.nextHit;
+    Object.assign(c,spawnTraits(game.cubes),{born:now+300+random(0,900),grow:GROW_MS});
+    solids.delete(c);
+  }
+  dirty=true;schedule();
+}
+// Boss defeated: +5000 points on the spot. The permanent +10% points boost is
+// tracked inside the boss module and stacks with every defeat.
+function awardBoss(now){
+  game.coins+=5000;
+  rewards.push({x:game.w/2,y:game.h/2,value:0,points:5000,born:now});
+  sfx('points');
 }
 
 // The same pixel-center scan conversion is used for drawing and picking.
@@ -501,8 +562,11 @@ function near(face,x,y,reach){
 }
 function tap(state,x,y,time,now,force){
   const reach=CURSOR_REACH*boost.radius/100;
+  if(BOSS.tapHit(x,y,time,now,force,reach)) return null; // the boss took the hit
   for(let i=0;i<state.cubes.length;i++){
-    const c=state.cubes[i], height=growth(c,time)*c.size;
+    const c=state.cubes[i];
+    if(c.dying) continue; // cubes shrunk by the boss vanish untouchable
+    const height=growth(c,time)*c.size;
     if(height<=0 || Math.abs(c.x-x)>22+reach || Math.abs(c.y-y)>24+reach) continue;
     const hit=faces(c.x,floorY(c),c.size,height).some(face=>{
       const [a,b]=span(face,y+.5);return (a<=x && x<b) || (reach>0 && near(face,x+.5,y+.5,reach));
@@ -513,6 +577,7 @@ function tap(state,x,y,time,now,force){
     if(c.hp==null) c.hp=CLICKS[c.value];
     if(!force && now<c.nextHit) return null;
     c.nextHit=now+HIT_COOLDOWN;
+    sfx('click'); // every contact hits; the final one also scores below
     if((c.hp-=boost.strength)>0){schedule();return null;}
     return replace(state,i,now);
   }
@@ -564,17 +629,22 @@ function terrain(){
 function paintGround(){
   const {w,h}=game;
   heights.set(natural);
-  // Level the surface under each footprint, blending back into the surrounding hill.
-  for(const c of game.cubes){
+  // Level the surface under each footprint, blending back into the surrounding
+  // hill. The boss footprint joins the list while it fights, with the flat and
+  // fade radii scaling up from the small-cube defaults to match its size.
+  const blocks=game.cubes.slice(),gb=BOSS.groundBlock();
+  if(gb) blocks.push(gb);
+  for(const c of blocks){
     const cx=c.x,cy=floorY(c);
+    const flat=c.size>2?c.size*12+6:18,fade=c.size>2?flat+16:33;
     const z=natural[Math.round(cy)*w+Math.round(cx)];
-    for(let y=Math.max(0,Math.floor(cy-18));y<Math.min(h,cy+18);y++){
-      for(let x=Math.max(0,Math.floor(cx-34));x<Math.min(w,cx+34);x++){
+    for(let y=Math.max(0,Math.floor(cy-fade));y<Math.min(h,cy+fade);y++){
+      for(let x=Math.max(0,Math.floor(cx-fade*1.9));x<Math.min(w,cx+fade*1.9);x++){
         const radius=Math.hypot(x-cx,(y-cy)/tilt);
-        if(radius>=33) continue;
+        if(radius>=fade) continue;
         const k=y*w+x;
-        const influence=1-smooth(clamp((radius-18)/15));
-        if(radius<=18 || heights[k]===natural[k]) heights[k]+=influence*(z-heights[k]);
+        const influence=1-smooth(clamp((radius-flat)/(fade-flat)));
+        if(radius<=flat || heights[k]===natural[k]) heights[k]+=influence*(z-heights[k]);
       }
     }
   }
@@ -767,12 +837,18 @@ function draw(now){
   const dt=shown?Math.max(0,Math.min(100,now-shown)):0;
   shown=now;particleBudget=96;
   updateEvent(dt);
+  BOSS.update(dt,now);
   ctx.drawImage(landscape,0,0);
+  // The boss impact jolts the scene; the painted ground stays put, so only
+  // the actors are shaken with it.
+  const quiver=BOSS.shake(now);
+  if(quiver) ctx.save(),ctx.translate(Math.round(quiver.x),Math.round(quiver.y));
   let growing=false;
   for(const c of game.cubes){
-    const t=growth(c,now);
+    let t=growth(c,now);
+    if(c.dying){t=1-clamp((now-(c.shrinkAt||0))/SHRINK_MS);if(t<=0) continue;}
     if(t<1) growing=true;
-    if(t>0 && c.value>=7){aura(c,now,t);}
+    if(t>0 && c.value>=7 && !c.dying){aura(c,now,t);}
   }
   pieces=pieces.filter(p=>now-p.born<p.life);
   for(const p of pieces){
@@ -782,16 +858,19 @@ function draw(now){
     drawCube(x,floor-z,p.size,p.size,p.value);
   }
   for(const c of game.cubes){
-    const t=growth(c,now);
-    if(t===1) solid(c);
+    let t=growth(c,now);
+    if(c.dying){t=1-clamp((now-(c.shrinkAt||0))/SHRINK_MS);if(t<=0) continue;}
+    if(t>=1) solid(c);
     else if(t>0){shadow(c,t*c.size);drawCube(c.x,floorY(c),c.size,t*c.size,c.value);}
   }
+  BOSS.draw(now);
+  if(quiver) ctx.restore();
   if(loader){drawLoader(now);growing=true;}
   rewards=rewards.filter(p=>now-p.born<850);
   for(const p of rewards) reward(p,now);
   counter();
   drawEvent();
-  idle=!growing && !pieces.length && !rewards.length && !(event.phase==='on' && event.total-event.left<2000);
+  idle=!growing && !pieces.length && !rewards.length && !(event.phase==='on' && event.total-event.left<2000) && BOSS.quiet(now);
   schedule();
 }
 function resize(){
@@ -812,7 +891,7 @@ function sweep(state,a,b,time,now,onHit,force){
   }
 }
 function pop(c,time,now){
-  sfx('click');sfx('points');
+  sfx('points');
   shatter(c,time,now);
   if(pieces.length>72) pieces.splice(0,pieces.length-72);
   dirty=true;schedule();
@@ -841,6 +920,16 @@ canvas.onpointerup=e=>{
   strokes.delete(e.pointerId);
 };
 canvas.onpointercancel=canvas.onlostpointercapture=e=>strokes.delete(e.pointerId);
+// Everything the boss module needs from the game, handed over in one place.
+BOSS.attach({
+  ctx,dims:()=>({w:game.w,h:game.h}),FONT,
+  polygon,faces,footprint,span,near,drawCracks,
+  rise:()=>rise,tilt:()=>tilt,clamp,random,
+  sfx,schedule,setDirty:()=>dirty=true,
+  pushPiece:p=>pieces.push(p),pushReward:r=>rewards.push(r),
+  hitCooldown:()=>HIT_COOLDOWN,damage:()=>boost.strength,
+  shrinkCubes,respawnCubes,bossMusic:bossMusicSwitch,awardBoss
+});
 window.addEventListener('resize',resize);
 resize();
 // Optional in-browser regression checks, kept off the normal startup path.
@@ -857,7 +946,24 @@ if(location.hash==='#test'){
     if(s.cubes.filter(q=>q.value===10).length>1) throw Error('Gold replacement cap failed');
   }
   if(s.coins!==total) throw Error('Drag scoring failed');
-  console.info('Click, drag, placement and gold checks passed');
+  // Boss checks: forced spawn, field shrink, the drop, the 500-hit break and
+  // the stacking reward — run twice so the +10% stacks are proven too.
+  game=layout(innerWidth/innerHeight,CUBE_COUNT,game,performance.now());
+  const bx=game.w/2,by=game.h/2,coinsBefore=game.coins;
+  BOSS.force(0);BOSS.update(0,3500);BOSS.update(0,4600);
+  if(!BOSS.fighting()) throw Error('Boss drop failed');
+  if(!game.cubes.every(c=>c.dying)) throw Error('Boss shrink failed');
+  if(BOSS.tapHit(bx-1,by+1,0,5000,true,0)!==true) throw Error('Boss hit failed');
+  let hits=1;
+  while(BOSS.fighting()&&hits<600){BOSS.tapHit(bx+1,by+1,0,5000+hits*10,true,0);hits++;}
+  if(BOSS.fighting()||game.coins!==coinsBefore+5000||BOSS.stacks()!==1) throw Error('Boss break failed');
+  if(game.cubes.some(c=>c.dying)) throw Error('Boss respawn failed');
+  BOSS.force(0);BOSS.update(0,3500);BOSS.update(0,4600);
+  hits=1;
+  while(BOSS.fighting()&&hits<600){BOSS.tapHit(bx+1,by+1,0,5000+hits*10,true,0);hits++;}
+  if(BOSS.stacks()!==2||BOSS.pointsMult()!==1.2) throw Error('Boss stacking failed');
+  BOSS.update(0,12000); // let the shatter window pass so the game is left idle
+  console.info('Click, drag, placement, gold and boss checks passed');
 }
 </script>
 </body>
