@@ -4,7 +4,7 @@
 // machinery is handed over once through BOSS.attach().
 // Life cycle: idle -> count (3s countdown while the field shrinks away) ->
 // drop (falls from the top; thump, dirt and a shockwave on impact) -> fight
-// (500 HP, no name, no health bar — the destroy stages show the damage) ->
+// (1000 HP, no name, no health bar — the destroy stages show the damage) ->
 // dead (shatters into debris, +5000 points and a permanent +10% points boost
 // that stacks every defeat) -> idle. No boss, no fight music, no problem.
 (function(){
@@ -13,7 +13,16 @@ const HP=1000,SIZE=4.4,COUNT_MS=3000,DROP_MS=850,RING_MS=900,SHAKE_MS=700,SHATTE
 const DIRT_COUNT=46,DEBRIS_COUNT=90;
 // Left, right, top — the same flat shading as every cube, in boss black.
 const BODY=['#171a1f','#0d0f12','#252a32'];
-let api=null,phase='idle',hp=HP,stacks=0,t0=0,deathAt=0,nextHit=0,lastTick=0,rings=null,shakeT=0;
+let api=null,phase='idle',hp=HP,stacks=0,t0=0,deathAt=0,nextHit=0,lastTick=0,rings=null,shakeT=0,jigAt=0;
+// Jell-o: every landed hit sends a subtle side-stretch through the massive
+// body — it widens a touch, squashes down and wobbles back on the same
+// damped spring the cubes use, just firmer for something this size.
+function spring(now){
+  if(!jigAt) return 0;
+  const t=(now-jigAt)/1000;
+  if(t>=.7) return 0;
+  return .045*Math.exp(-t*7)*Math.cos(t*26);
+}
 function startCountdown(now){
   phase='count';t0=now;hp=HP;lastTick=4;
   api.shrinkCubes(now);
@@ -129,9 +138,9 @@ function drop(now,bx,by){
   polys.forEach((face,i)=>api.polygon(face,BODY[i],ctx));
 }
 function body(now,bx,by){
-  const ctx=api.ctx;
-  api.polygon(api.footprint(bx,by,SIZE*1.03),'#4f944c',ctx);
-  const polys=api.faces(bx,by,SIZE,SIZE);
+  const j=spring(now),w=SIZE*(1+j),ht=SIZE*(1-j*.7),ctx=api.ctx;
+  api.polygon(api.footprint(bx,by,w*1.03),'#4f944c',ctx);
+  const polys=api.faces(bx,by,w,ht);
   aura(now,polys,1);
   polys.forEach((face,i)=>api.polygon(face,BODY[i],ctx));
   if(hp<HP) api.drawCracks(polys,Math.min(9,Math.floor((1-hp/HP)*10)),ctx);
@@ -171,6 +180,7 @@ window.BOSS={
     if(!force&&now<nextHit) return true;
     nextHit=now+api.hitCooldown();
     hp-=api.damage();
+    jigAt=now;
     if(hp<=0){die(now);return true;}
     api.sfx('click');
     api.schedule();

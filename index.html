@@ -16,17 +16,15 @@ canvas{display:block;width:100%;height:100%;image-rendering:pixelated;touch-acti
 <body>
 <canvas height="360"></canvas>
 <script src="boss.js"></script>
+<script src="events.js"></script>
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js';
 
 const CUBE_COUNT = 35; // 25–50
 const GROW_MS = 500, RESPAWN_MS = 900, SHRINK_MS = 420;
-// Random event times, in milliseconds.
-const EVENT_GAP=[20000,45000], COUNTDOWN_MS=5000, EVENT_MS=[20000,120000];
-// Boss fights pull boosts in fast: waits collapse to this short gap while the
-// boss is around, so the player keeps getting help against its 500 health.
-const BOSS_GAP=[6000,9000];
 const CURSOR_REACH=24; // extra click radius at +100%, in low-res pixels
+// Random events — common and rare — live in events.js; this file only reads
+// their live values through EVT.
 // Mining: a cube takes a rarity-based number of hits to break — 3 for the
 // weakest tier, +2 per rarity up to 21 for gold. Deliberate clicks always
 // land; drag contacts are paced so sweeping cannot machine-gun a cube apart.
@@ -49,17 +47,6 @@ const CRACK_SHEET=[
   [[5,8],[11,8],[10,11],[12,9],[11,11],[10,4],[8,14],[3,3]],
   [[13,3],[4,14],[12,14],[15,5],[2,3],[2,13],[1,12],[4,1]]
 ];
-// The strength event sits last so saves from before it existed restore with
-// their old event index still pointing at the same boost.
-const EVENTS=[
-  {key:'points',name:'POINTS X',min:2,max:5,step:1,unit:''},
-  {key:'radius',name:'CURSOR RADIUS +',min:10,max:100,step:5,unit:'%'},
-  {key:'spawn',name:'SPAWN RATE +',min:10,max:100,step:5,unit:'%'},
-  {key:'luck',name:'CUBE LUCK +',min:5,max:50,step:5,unit:'%'},
-  {key:'strength',name:'BREAKING STRENGTH X',min:2,max:10,step:1,unit:''}
-];
-const calm={points:1,radius:0,spawn:0,luck:0,strength:1};
-let boost={...calm};
 // Left, right, top, relative spawn weight.
 const tiers=[null,
  ['#e7e9ed','#c3c8d0','#ffffff',280],
@@ -82,7 +69,7 @@ function roll(){
 }
 function luckyRoll(){
   const value=roll();
-  return Math.random()<boost.luck/100 ? Math.max(value,roll()) : value;
+  return Math.random()<EVT.boost('luck')/100 ? Math.max(value,roll()) : value;
 }
 function traits(value=roll()){
   return {value,size:value===10?random(1.12,1.19):random(.63,1.08),phase:Math.random()*6.28,hp:CLICKS[value]};
@@ -167,11 +154,15 @@ else for(const key in SFX){
     });
 }
 music.addEventListener('canplaythrough',markAsset,{once:true});
+music.addEventListener('loadedmetadata',markAsset,{once:true});
 music.addEventListener('error',markAsset,{once:true});
 bossMusic.addEventListener('canplaythrough',markAsset,{once:true});
+bossMusic.addEventListener('loadedmetadata',markAsset,{once:true});
 bossMusic.addEventListener('error',markAsset,{once:true});
-// Never let a stalled resource hold the loading screen hostage.
-setTimeout(()=>{ready=Math.max(ready,ASSETS);},15000);
+// Never let a stalled resource hold the loading screen hostage — mobile
+// browsers often defer audio until first interaction, so the cap doubles as
+// the worst-case wait. Anything still loading simply joins in later.
+setTimeout(()=>{ready=Math.max(ready,ASSETS);},7000);
 function sfx(key){
   const sound=SFX[key];
   if(useDom){ // no WebAudio or no fetch access (file://): cycle pooled elements
@@ -203,7 +194,9 @@ function sfx(key){
 // Sound can only start by itself where the browser allows autoplay, so the
 // soundtrack keeps trying at startup and every couple of seconds and begins
 // the instant it is permitted — a click is only the fallback, never required.
-const tryMusic=()=>{if(!bossMusicOn && !music.error && music.paused) music.play().catch(()=>{});};
+// A hidden tab never asks: mobile browsers keep playing tab audio, so the
+// music is only ever allowed to come back once the page is visible again.
+const tryMusic=()=>{if(document.hidden) return;if(!bossMusicOn && !music.error && music.paused) music.play().catch(()=>{});};
 // Boss fights take over the speakers: the soundtrack steps aside for boss.mp3,
 // and on defeat tryMusic brings the soundtrack's own fade-in back.
 function bossMusicSwitch(on){
@@ -230,13 +223,10 @@ function packSave(){
   // Spare slots carry no traits until promoted, so they pack as x.y.0.0.0.
   const cubes=all.map(c=>Math.round(c.x)+'.'+Math.round(c.y)+'.'+(c.value||0)+'.'
     +Math.round((c.size||0)*100)+'.'+Math.round((c.phase||0)*1000)).join('|');
-  const e=event.phase==='on'
-    ?'2.'+event.ei+'.'+boost[EVENTS[event.ei].key]+'.'+Math.round(event.left)+'.'+Math.round(event.total)
-    :(event.phase==='count'?1:0)+'.-1.0.'+Math.round(event.left)+'.0';
-  // Version 2 appends the permanent boss point stacks; version 1 saves (from
-  // before the boss existed) still load, restoring as zero stacks.
-  return ['2',String(Math.max(0,Math.floor(game.coins))),game.w+'.'+game.h,cubes,e,
-    String(Math.max(0,BOSS.stacks()))].join('~');
+  // Version 4 carries the whole event stack as the string events.js packs;
+  // older versions still load — their event encodings are understood there.
+  return ['4',String(Math.max(0,Math.floor(game.coins))),game.w+'.'+game.h,cubes,
+    EVT.pack(),String(Math.max(0,BOSS.stacks()))].join('~');
 }
 function writeSave(){
   if(!BOSS.saveSafe()) return; // the boss sequence is never saved mid-fight
@@ -248,8 +238,8 @@ function parseSave(str){
   try{
     const [ver,coins,dims,list,ev,stacks]=str.split('~');
     const [w,h]=dims.split('.').map(Number),coinsN=+coins,
-      stacksN=ver==='2'?Math.max(0,+stacks||0):0;
-    if(!(ver==='1'||ver==='2')||!(coinsN>=0)||!(w>=120)||!(h>=120)) return null;
+      stacksN=ver==='1'?0:Math.max(0,+stacks||0);
+    if(!(ver==='1'||ver==='2'||ver==='3'||ver==='4')||!(coinsN>=0)||!(w>=120)||!(h>=120)) return null;
     const cubes=list.split('|').map(s=>{
       const [x,y,v,sz,ph]=s.split('.').map(Number);
       if(!(x>=0&&y>=0&&v>=0&&v<=10)) return null;
@@ -258,10 +248,10 @@ function parseSave(str){
       return {x,y,value:v,size:sz/100,phase:ph/1000};
     });
     if(!cubes.length||cubes.some(q=>!q)) return null;
-    const [phase,k,v,left,total]=ev.split('.').map(Number);
-    if(!(phase>=0&&phase<=2&&left>=0)) return null;
+    // The event field is validated (and, for old saves, decoded) by events.js;
+    // a bad one just restores a fresh timer instead of failing the whole save.
     return {coins:coinsN,w,h,cubes:cubes.slice(0,CUBE_COUNT),spare:cubes.slice(CUBE_COUNT),
-      event:{phase,k,v,left,total},stacks:stacksN};
+      event:ev,stacks:stacksN};
   }catch(e){return null;}
 }
 function readSave(){
@@ -274,7 +264,13 @@ function readSave(){
 }
 save=readSave();
 setInterval(()=>{if(game&&!loader)writeSave();},1000);
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&game&&!loader)writeSave();});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden&&game&&!loader)writeSave();
+  // Tabbing away silences everything at once — mobile browsers keep playing
+  // tab audio otherwise — and coming back resumes where it left off.
+  if(document.hidden){ac?.suspend?.();music.pause();bossMusic.pause();}
+  else{ac?.resume?.();tryMusic();}
+});
 window.addEventListener('pagehide',()=>{if(game&&!loader)writeSave();});
 window.addEventListener('beforeunload',()=>{if(game&&!loader)writeSave();});
 
@@ -297,7 +293,7 @@ try{
 const LOADER_MIN=1200,LOADER_FADE=600,LOADER_STAGGER=1400,LOADER_DELAY=1000;
 let loader={start:performance.now(),disp:0,doneAt:0,spawned:false};
 const loaderCube={x:0,y:0,size:2.6};
-let counterAlpha=0;
+let counterAlpha=0,counterBox=null;
 function spawnAll(now){
   game=layout(innerWidth/innerHeight,CUBE_COUNT,null,now);
   if(save){
@@ -317,13 +313,7 @@ function spawnAll(now){
     }
     game.coins=save.coins;
     BOSS.setStacks(save.stacks||0);
-    const ev=save.event;
-    if(ev.phase===2&&ev.k>=0&&ev.k<EVENTS.length&&ev.v>0){
-      boost={...calm,[EVENTS[ev.k].key]:ev.v};
-      event={phase:'on',left:ev.left,total:ev.total,ei:ev.k,
-        label:EVENTS[ev.k].name+ev.v+EVENTS[ev.k].unit};
-    }else if(ev.phase===1) event={phase:'count',left:ev.left};
-    else event={phase:'wait',left:ev.left};
+    EVT.loadEvent(save.event); // false just leaves a fresh event timer
   }else for(const c of game.cubes){
     c.born=now+LOADER_DELAY+250+Math.random()*LOADER_STAGGER;c.grow=GROW_MS;
   }
@@ -379,6 +369,7 @@ function counter(){
   ctx.textAlign='center';ctx.textBaseline='top';
   ctx.fillStyle='#fff';
   const coins=abbrev(game.coins),coinsWidth=ctx.measureText(coins).width;
+  counterBox={x:Math.round(canvas.width/2),width:coinsWidth};
   ctx.fillText(coins,Math.round(canvas.width/2),14);
   // The permanent boss reward, tucked into the counter's bottom-right corner.
   const bt=BOSS.boostText();
@@ -443,7 +434,8 @@ function layout(aspect,count,previous,now){
 }
 function spawnTraits(cubes){
   let value=luckyRoll();
-  if(value===10 && cubes.some(c=>c.value===10)){
+  if(EVT.legendaryOnly()) value=10; // LEGENDARY RUSH: the whole field turns gold
+  else if(value===10 && cubes.some(c=>c.value===10)){
     do { value=roll(); } while(value===10);
   }
   return traits(value);
@@ -456,13 +448,30 @@ function replace(state,index,now){
     next=state.spare[n];
     state.spare[n]=old;
   }
-  const speed=1+boost.spawn/100;
+  const speed=1+EVT.boost('spawn')/100;
   const fresh=spawnTraits(state.cubes);
   state.cubes[index]={x:next.x,y:next.y,...fresh,born:now+RESPAWN_MS/speed,grow:GROW_MS/speed};
   if(fresh.value===10) sfx('legendary');
-  state.coins+=old.value*boost.points*BOSS.pointsMult();
+  EVT.broken(now); // the streak ticks and the rare events roll per broken cube
+  state.coins+=EVT.score(old.value);
   BOSS.roll(now); // 1 in 10,000 broken blocks wakes the boss
   return old;
+}
+// AUTO BREAK's timed contact: the next standing, fully grown cube in the
+// round-robin takes one chip — cracks deepen by stages, never instantly, and
+// every break scores, respawns and rolls the rares exactly like a tap does.
+let autoIndex=0;
+function autoBreak(now){
+  const cubes=game.cubes;
+  for(let tries=cubes.length;tries>0;tries--){
+    const i=autoIndex%cubes.length;
+    autoIndex++;
+    const c=cubes[i];
+    if(c.dying||growth(c,now)<1||(c.hp!=null&&now<c.nextHit)) continue;
+    c.nextHit=now+HIT_COOLDOWN;
+    chip(game,i,c,now);
+    return;
+  }
 }
 // The boss clears the field: everything still standing shrinks away, and after
 // the fight the same slots repopulate with fresh cubes, spawning as normally.
@@ -482,11 +491,14 @@ function respawnCubes(now){
   }
   dirty=true;schedule();
 }
-// Boss defeated: +5000 points on the spot. The permanent +10% points boost is
-// tracked inside the boss module and stacks with every defeat.
+// Boss defeated: +5000 points on the spot, multiplied by everything in the
+// event stack (POINTS X, the streak, EVENTS MANIA...) exactly like any other
+// scoring. The permanent +10% stacks live in the boss module and multiply
+// on top.
 function awardBoss(now){
-  game.coins+=5000;
-  rewards.push({x:BOSS.spot().x,y:BOSS.spot().y,value:0,points:5000,born:now});
+  const points=Math.round(5000*EVT.mult());
+  game.coins+=points;
+  rewards.push({x:BOSS.spot().x,y:BOSS.spot().y,value:0,points,born:now});
   sfx('points');
 }
 
@@ -556,15 +568,55 @@ function drawCracks(polys,stage,g){
   g.globalAlpha=1;
 }
 function growth(c,now){return smooth(clamp((now-c.born)/(c.grow||GROW_MS)));}
+// Square reach: an edge is in range when its square (Chebyshev) distance from
+// the cursor is within reach — max(|dx|,|dy|) — so the mining zone around the
+// pointer is a true axis-aligned square and the CURSOR RADIUS square drawn on
+// top is exact to the pixel, corners included. The minimum over an edge
+// segment sits at an endpoint or where |dx| and |dy| cross, so four candidate
+// points settle it exactly. The boss hit test shares this, keeping its zone
+// square too.
 function near(face,x,y,reach){
   return face.some((b,i)=>{
-    const a=face[(i+face.length-1)%face.length],dx=b[0]-a[0],dy=b[1]-a[1];
-    const t=clamp(((x-a[0])*dx+(y-a[1])*dy)/(dx*dx+dy*dy||1));
-    return Math.hypot(x-a[0]-t*dx,y-a[1]-t*dy)<=reach;
+    const a=face[(i+face.length-1)%face.length],ux=b[0]-a[0],uy=b[1]-a[1];
+    const dx0=a[0]-x,dy0=a[1]-y;
+    let best=Math.max(Math.abs(dx0),Math.abs(dy0));
+    const end=Math.max(Math.abs(dx0+ux),Math.abs(dy0+uy));
+    if(end<best) best=end;
+    const t1=ux!==uy?(dy0-dx0)/(ux-uy):-1,t2=ux+uy?(-dy0-dx0)/(ux+uy):-1;
+    for(const t of t1>0&&t1<1?[t1]:[]){
+      const m=Math.max(Math.abs(dx0+ux*t),Math.abs(dy0+uy*t));
+      if(m<best) best=m;
+    }
+    for(const t of t2>0&&t2<1?[t2]:[]){
+      const m=Math.max(Math.abs(dx0+ux*t),Math.abs(dy0+uy*t));
+      if(m<best) best=m;
+    }
+    return best<=reach;
   });
 }
+// Jell-o: every landed contact sends a subtle side-stretch through the cube —
+// it widens a touch and squashes down, then wobbles back on a damped spring.
+// The boss runs the same spring, firmer for something that size.
+function jiggle(c,now){c.jig=now;schedule();}
+function jello(c,now){
+  if(!c.jig) return 0;
+  const t=(now-c.jig)/1000;
+  if(t>=.6){delete c.jig;return 0;}
+  return .1*Math.exp(-t*7)*Math.cos(t*26);
+}
+// One mining contact on a standing cube — the player's clicks and AUTO
+// BREAK's timed ones land exactly the same way: a jell-o wobble, then
+// breaking strength off the rarity-based health; the final hit replaces the
+// cube with a fresh spawn and scores. The click lives in tap() — it belongs
+// to the player's taps alone, never to the auto-miner's hum.
+function chip(state,i,c,now){
+  jiggle(c,now);
+  if(c.hp==null) c.hp=CLICKS[c.value];
+  if(!EVT.oneHit() && (c.hp-=EVT.boost('strength'))>0){schedule();return null;}
+  return replace(state,i,now);
+}
 function tap(state,x,y,time,now,force){
-  const reach=CURSOR_REACH*boost.radius/100;
+  const reach=reachNow();
   if(BOSS.tapHit(x,y,time,now,force,reach)) return null; // the boss took the hit
   for(let i=0;i<state.cubes.length;i++){
     const c=state.cubes[i];
@@ -575,14 +627,13 @@ function tap(state,x,y,time,now,force){
       const [a,b]=span(face,y+.5);return (a<=x && x<b) || (reach>0 && near(face,x+.5,y+.5,reach));
     });
     if(!hit) continue;
-    // Mine, don't shatter: each contact takes the current breaking strength
-    // off the cube's rarity-based health; only the final one breaks it.
+    // Mine, don't shatter: contacts are paced, and only the damage-dealing
+    // ones chip; the wobble lives inside chip(), the click stays with you.
     if(c.hp==null) c.hp=CLICKS[c.value];
     if(!force && now<c.nextHit) return null;
     c.nextHit=now+HIT_COOLDOWN;
-    sfx('click'); // every contact hits; the final one also scores below
-    if((c.hp-=boost.strength)>0){schedule();return null;}
-    return replace(state,i,now);
+    sfx('click'); // every player contact clicks; the final one also scores below
+    return chip(state,i,c,now);
   }
   return null;
 }
@@ -705,7 +756,7 @@ function solid(c){
 }
 function shatter(c,time,now){
   const angle=random(0,Math.PI*2);
-  rewards.push({x:c.x,y:c.y,value:c.value,points:c.value*boost.points,born:now});
+  rewards.push({x:c.x,y:c.y,value:c.value,points:EVT.score(c.value),born:now});
   for(let i=0;i<6;i++){
     const a=angle+i*Math.PI/3+random(-.22,.22),r=random(12,25)*c.size;
     pieces.push({x:c.x,y:floorY(c),value:c.value,dx:r*Math.cos(a),dy:r*Math.sin(a)*tilt,
@@ -767,57 +818,6 @@ function reward(p,now){
   }
   ctx.globalAlpha=1;
 }
-// Events: wait, count down, then run.
-const step=(min,max,by)=>min+by*Math.floor(Math.random()*((max-min)/by+1));
-let event={phase:'wait',left:random(...EVENT_GAP)};
-function updateEvent(dt){
-  if(loader) return; // the event clock starts once the loading screen is gone
-  event.left-=dt;
-  if(event.phase==='wait' && BOSS.active() && event.left>BOSS_GAP[1]) event.left=random(...BOSS_GAP);
-  if(event.phase==='count' && event.left>0){
-    const tick=Math.ceil(event.left/1000);
-    if(tick!==event.tick){event.tick=tick;sfx('countdown');}
-  }
-  if(event.left>0) return;
-  if(event.phase==='wait') event={phase:'count',left:COUNTDOWN_MS};
-  else if(event.phase==='count'){
-    const i=Math.floor(Math.random()*EVENTS.length),e=EVENTS[i];
-    const value=step(e.min,e.max,e.step),total=random(...EVENT_MS);
-    boost={...calm,[e.key]:value};
-      event={phase:'on',left:total,total,ei:i,label:e.name+value+e.unit};
-    sfx('event');
-  } else {
-    boost={...calm};
-    event={phase:'wait',left:random(...(BOSS.active()?BOSS_GAP:EVENT_GAP))};
-  }
-}
-function drawEvent(){
-  if(loader) return;
-  const {w,h}=game;
-  ctx.textAlign='center';ctx.textBaseline='top';
-  if(event.phase==='count'){
-    ctx.font='8px '+FONT;
-    ctx.fillStyle='#fff';
-    ctx.fillText(String(Math.ceil(event.left/1000)),Math.round(w/2),Math.round(h/2-4));
-  }
-  if(event.phase!=='on') return;
-  // Pop in at the center at native size — the same crisp 1:1 scale as the
-  // counter — hold, then glide to the bottom-left corner.
-  const age=event.total-event.left,label=event.label;
-  const pop=clamp(age/300),move=smooth(clamp((age-1600)/500));
-  ctx.font='8px '+FONT;ctx.textAlign='left';
-  const x=Math.round((w-ctx.measureText(label).width)/2*(1-move)+8*move);
-  const y=Math.round(((h-8)/2-4*(1-pop))*(1-move)+(h-26)*move);
-  ctx.globalAlpha=move?1:pop;
-  ctx.fillStyle='#fff';
-  ctx.fillText(label,x,y);
-  ctx.globalAlpha=1;
-  if(move===1){
-    const t=Math.ceil(event.left/1000);
-    ctx.fillText(Math.floor(t/60)+':'+String(t%60).padStart(2,'0'),8,h-15);
-  }
-}
-
 let frame=0,shown=0,dirty=false,idle=false;
 const strokes=new Map();
 function schedule(){if(!frame) frame=requestAnimationFrame(draw);}
@@ -827,14 +827,14 @@ function draw(now){
   if(dirty){paintGround();dirty=false;}
   const dt=shown?Math.max(0,Math.min(100,now-shown)):0;
   shown=now;particleBudget=96;
-  updateEvent(dt);
+  EVT.update(dt,now);
   BOSS.update(dt,now);
   ctx.drawImage(landscape,0,0);
   // The boss impact jolts the scene; the painted ground stays put, so only
   // the actors are shaken with it.
   const quiver=BOSS.shake(now);
   if(quiver) ctx.save(),ctx.translate(Math.round(quiver.x),Math.round(quiver.y));
-  let growing=false;
+  let growing=false,jiggling=false;
   for(const c of game.cubes){
     let t=growth(c,now);
     if(c.dying){t=1-clamp((now-(c.shrinkAt||0))/SHRINK_MS);if(t<=0) continue;}
@@ -851,17 +851,32 @@ function draw(now){
   for(const c of game.cubes){
     let t=growth(c,now);
     if(c.dying){t=1-clamp((now-(c.shrinkAt||0))/SHRINK_MS);if(t<=0) continue;}
-    if(t>=1) solid(c);
-    else if(t>0){shadow(c,t*c.size);drawCube(c.x,floorY(c),c.size,t*c.size,c.value);}
+    const j=jello(c,now); // a landed hit leaves the cube wobbling for a beat
+    if(j) jiggling=true;
+    if(t>=1){
+      // Standing cubes render from the cache; a wobbling one draws live so
+      // it can stretch wider and squash shorter while its base stays planted.
+      if(j){
+        shadow(c,c.size);
+        const w=c.size*(1+j),ht=c.size*(1-j*.7),polys=faces(c.x,floorY(c),w,ht);
+        polys.forEach((face,i)=>polygon(face,tiers[c.value][i]));
+        const stage=damageStage(c);
+        if(stage>=0) drawCracks(polys,stage,ctx);
+      }else solid(c);
+    }else if(t>0){
+      shadow(c,t*c.size);
+      drawCube(c.x,floorY(c),c.size*(1+j),t*c.size*(1-j*.7),c.value);
+    }
   }
   BOSS.draw(now);
   if(quiver) ctx.restore();
   if(loader){drawLoader(now);growing=true;}
   rewards=rewards.filter(p=>now-p.born<850);
   for(const p of rewards) reward(p,now);
+  drawReach(now);
   counter();
-  drawEvent();
-  idle=!growing && !pieces.length && !rewards.length && !(event.phase==='on' && event.total-event.left<2000) && BOSS.quiet(now);
+  EVT.draw(now);
+  idle=!growing && !jiggling && !pieces.length && !rewards.length && !EVT.busy() && BOSS.quiet(now);
   schedule();
 }
 function resize(){
@@ -911,6 +926,79 @@ canvas.onpointerup=e=>{
   strokes.delete(e.pointerId);
 };
 canvas.onpointercancel=canvas.onlostpointercapture=e=>strokes.delete(e.pointerId);
+// The CURSOR RADIUS square: while a radius boost is live, the boundary of the
+// mining zone traces the pointer as a shimmer that warps the surface — no
+// stroke, no fill, nothing drawn at all. A snapshot of the scene is taken and
+// the strips along the square's four edges are redrawn shifted by a slow
+// traveling ripple, so the ground and cubes visibly bend along a square edge
+// that fits the pixel art. The square is drawn in game pixels with half-side
+// reachNow(), the exact zone the hit test mines with (near() uses the same
+// square metric), so any cube edge the shimmer crosses is yours to break.
+// With a mouse it rides the cursor always; on touch it only appears while a
+// finger is down, since a phone has no hovering cursor to track.
+const mouse={x:0,y:0,on:false};
+function reachNow(){return CURSOR_REACH*EVT.boost('radius')/100;}
+const warpCv=document.createElement('canvas'),warpCtx=warpCv.getContext('2d');
+function drawReach(now){
+  if(!mouse.on||loader||reachNow()<=0) return;
+  const reach=reachNow(),side=Math.round(reach*2),band=4,amp=3,period=22,speed=.004;
+  const margin=band+amp,x0=Math.round(mouse.x-side/2),y0=Math.round(mouse.y-side/2);
+  const w=side+margin*2,h=side+margin*2;
+  if(warpCv.width!==w||warpCv.height!==h){warpCv.width=w;warpCv.height=h;}
+  // Snapshot the square plus a margin once, then redraw the strips along each
+  // edge shifted by the ripple — the boundary pinches: the strip just inside
+  // the square slides against the strip just outside, so the seam itself
+  // waves across the surface. The bend is the only trace left behind.
+  warpCtx.clearRect(0,0,w,h);
+  warpCtx.drawImage(ctx.canvas,x0-margin,y0-margin,w,h,0,0,w,h);
+  ctx.globalAlpha=1;
+  const edges=[[x0,y0,true],[x0,y0+side,true],[x0,y0,false],[x0+side,y0,false]];
+  for(let e=0;e<edges.length;e++){
+    const [ex,ey,horiz]=edges[e],base=e*side;
+    let u=0;
+    while(u<side){
+      const o=Math.round(amp*Math.sin((base+u)/period*2*Math.PI-now*speed));
+      let run=1;
+      while(u+run<side&&Math.round(amp*Math.sin((base+u+run)/period*2*Math.PI-now*speed))===o) run++;
+      const px=ex+(horiz?u:0),py=ey+(horiz?0:u);
+      const u0=px-(x0-margin),v0=py-(y0-margin);
+      const sw=horiz?run:band,sh=horiz?band:run;
+      if(horiz){
+        ctx.drawImage(warpCv,u0,v0-band,sw,sh,px,py-band+o,sw,sh);
+        ctx.drawImage(warpCv,u0,v0,sw,sh,px,py-o,sw,sh);
+      }else{
+        ctx.drawImage(warpCv,u0-band,v0,sw,sh,px-band+o,py,sw,sh);
+        ctx.drawImage(warpCv,u0,v0,sw,sh,px-o,py,sw,sh);
+      }
+      u+=run;
+    }
+  }
+}
+function trackPointer(e){
+  if(!game) return;
+  mouse.x=e.clientX/innerWidth*game.w;
+  mouse.y=e.clientY/innerHeight*game.h;
+  mouse.on=e.pointerType!=='touch'||touchDown;
+  if(!loader&&reachNow()>0){idle=false;schedule();}
+}
+let touchDown=false;
+window.addEventListener('pointermove',trackPointer,{passive:true});
+window.addEventListener('pointerdown',e=>{
+  if(e.pointerType!=='touch') return;
+  touchDown=true;trackPointer(e); // a tap shows the square for as long as it lasts
+},{passive:true});
+window.addEventListener('pointerup',e=>{
+  if(e.pointerType!=='touch') return;
+  touchDown=false;mouse.on=false;schedule();
+},{passive:true});
+window.addEventListener('pointercancel',e=>{
+  if(e.pointerType!=='touch') return;
+  touchDown=false;mouse.on=false;schedule();
+},{passive:true});
+window.addEventListener('pointerout',e=>{
+  if(e.pointerType==='touch'||e.relatedTarget) return; // mouse left the window
+  mouse.on=false;schedule();
+});
 // Everything the boss module needs from the game, handed over in one place.
 BOSS.attach({
   ctx,dims:()=>({w:game.w,h:game.h}),FONT,
@@ -918,13 +1006,22 @@ BOSS.attach({
   rise:()=>rise,tilt:()=>tilt,clamp,random,
   sfx,schedule,setDirty:()=>dirty=true,
   pushPiece:p=>pieces.push(p),pushReward:r=>rewards.push(r),
-  hitCooldown:()=>HIT_COOLDOWN,damage:()=>boost.strength,
+  hitCooldown:()=>HIT_COOLDOWN,damage:()=>EVT.boost('strength'),
   shrinkCubes,respawnCubes,bossMusic:bossMusicSwitch,awardBoss
+});
+// Everything the events module needs from the game, handed over in one place.
+EVT.attach({
+  ctx,dims:()=>({w:game.w,h:game.h}),FONT,
+  loader:()=>!!loader,counterAlpha:()=>counterAlpha,counterBox:()=>counterBox,
+  autoBreak:now=>autoBreak(now),
+  sfx
 });
 window.addEventListener('resize',resize);
 resize();
 // Optional in-browser regression checks, kept off the normal startup path.
 if(location.hash==='#test'){
+  EVT.muted=true; // rare rolls would make the deterministic checks flaky
+  const naturalRoll=BOSS.roll;BOSS.roll=()=>{}; // so would the 1-in-10,000 boss
   check();
   const s=layout(16/9,CUBE_COUNT,null,-500);
   const total=s.cubes.reduce((sum,c)=>sum+c.value,0);
@@ -946,15 +1043,65 @@ if(location.hash==='#test'){
   if(!game.cubes.every(c=>c.dying)) throw Error('Boss shrink failed');
   if(BOSS.tapHit(spot.x-1,spot.y+1,0,5000,true,0)!==true) throw Error('Boss hit failed');
   let hits=1;
-  while(BOSS.fighting()&&hits<600){BOSS.tapHit(spot.x+1,spot.y+1,0,5000+hits*10,true,0);hits++;}
-  if(BOSS.fighting()||game.coins!==coinsBefore+5000||BOSS.stacks()!==1) throw Error('Boss break failed');
+  while(BOSS.fighting()&&hits<2000){BOSS.tapHit(spot.x+1,spot.y+1,0,5000+hits*10,true,0);hits++;}
+  if(BOSS.fighting()||game.coins!==coinsBefore+Math.round(5000*BOSS.pointsMult())||BOSS.stacks()!==1) throw Error('Boss break failed');
   if(game.cubes.some(c=>c.dying)) throw Error('Boss respawn failed');
   BOSS.force(0);BOSS.update(0,3500);BOSS.update(0,4600);
   hits=1;
-  while(BOSS.fighting()&&hits<600){BOSS.tapHit(spot.x+1,spot.y+1,0,5000+hits*10,true,0);hits++;}
+  while(BOSS.fighting()&&hits<2000){BOSS.tapHit(spot.x+1,spot.y+1,0,5000+hits*10,true,0);hits++;}
   if(BOSS.stacks()!==2||BOSS.pointsMult()!==1.2) throw Error('Boss stacking failed');
+  if(game.coins!==coinsBefore+Math.round(5000*1.1)+Math.round(5000*1.2)) throw Error('Boss payout failed');
   BOSS.update(0,12000); // let the shatter window pass so the game is left idle
-  console.info('Click, drag, placement, gold and boss checks passed');
+  // Rare events: force each one on and prove it activates, stacks, packs and
+  // scores. Forcing adds to the stack instead of replacing — by the end every
+  // rare is live at once and nothing cancelled anything.
+  EVT.reset();
+  EVT.force(6);
+  if(!EVT.legendaryOnly()) throw Error('Legendary rush failed');
+  EVT.force(7);
+  if(!EVT.oneHit()||!EVT.legendaryOnly()) throw Error('One hit stacking failed');
+  EVT.force(8);EVT.broken(0);
+  if(EVT.score(10)!==5*BOSS.pointsMult()) throw Error('Streak scoring failed');
+  EVT.broken(1);
+  if(EVT.score(10)!==10*BOSS.pointsMult()) throw Error('Streak scoring failed');
+  EVT.force(9);
+  if(EVT.boost('points')<2||EVT.boost('strength')<2||EVT.boost('radius')<10||EVT.boost('spawn')<10||EVT.boost('luck')<5) throw Error('Events mania failed');
+  const maniaPts=EVT.boost('points'),maniaSpawn=EVT.boost('spawn');
+  EVT.force(10);
+  if(!EVT.oneHit()) throw Error('Speed demon failed');
+  if(EVT.boost('points')!==maniaPts*2||EVT.boost('spawn')!==maniaSpawn+250) throw Error('Speed demon stacking failed');
+  const packed=EVT.pack();
+  EVT.loadEvent(packed);
+  if(EVT.pack()!==packed) throw Error('Event save failed');
+  if(!EVT.oneHit()||EVT.boost('points')!==maniaPts*2||EVT.boost('spawn')!==maniaSpawn+250) throw Error('Event restore failed');
+  // Duplicates: a second LEGENDARY RUSH while one is live is refused.
+  EVT.force(6);
+  if(EVT.pack().split(';').filter(p=>p.startsWith('R.rush')).length!==1) throw Error('Duplicate event failed');
+  // Reach square: the indicator reads the exact reach the hit test mines
+  // with, and the roll respects the new +300% ceiling. Clean-room force — a
+  // live activation must fold its boost in exactly like a save restore does.
+  EVT.reset();EVT.force(1);
+  const ring=reachNow();
+  if(!(ring>CURSOR_REACH&&ring<=CURSOR_REACH*4+1e-9)) throw Error('Reach square failed');
+  // Square reach geometry: an axis point mines exactly at reach and not one
+  // pixel further, while diagonal corners extend past what a circle allowed.
+  const sq=[[0,0],[32,0],[32,32],[0,32]];
+  if(!near(sq,16,-16,16)||near(sq,16,-16,15)) throw Error('Square reach axis failed');
+  if(!near(sq,44,-12,16)) throw Error('Square reach corner failed');
+  if(near(sq,20,-17,16)) throw Error('Square reach outside failed');
+  EVT.reset();EVT.force(0);
+  if(EVT.boost('points')<2) throw Error('Live common boost failed');
+  // AUTO BREAK: staged mining — each tick chips the next cube one hit deeper,
+  // never instantly, and nothing scores until a cube finally gives.
+  EVT.reset();
+  EVT.force(5);
+  EVT.update(0,20000); // one chip tick once the field is standing again
+  EVT.update(0,20450); // the next tick chips the next cube in the round-robin
+  const chipped=game.cubes.filter(c=>c.hp!=null&&c.hp<CLICKS[c.value]);
+  if(chipped.length!==2||chipped.some(c=>c.hp!==CLICKS[c.value]-1)) throw Error('Auto break staging failed: '+chipped.length+' chipped ['+chipped.map(c=>c.hp+'/'+CLICKS[c.value])+']');
+  if(game.cubes.some(c=>c.dying)) throw Error('Auto break must break by stages');
+  BOSS.roll=naturalRoll; // hand the 1-in-10,000 back to the real game
+  console.info('Click, drag, placement, gold, boss and event checks passed');
 }
 </script>
 </body>
