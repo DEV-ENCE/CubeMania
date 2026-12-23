@@ -176,14 +176,16 @@ window.BOSS={
     if(Math.random()>=Math.pow(2,Math.floor(dry/2500))/10000) return;
     dry=0;startCountdown(now);
   },
-  // Hit test against the boss body; consumes the contact when it lands.
+  // Hit test against the boss body; consumes the contact when it lands. Same
+  // rule as the cubes: a deliberate press reaches the body from the whole
+  // reach square, a drag contact only from the cursor point itself.
   tapHit(x,y,time,now,force,reach){
     if(phase!=='fight'||!api) return false;
     const {x:bx,y:by}=spot();
     if(Math.abs(x-bx)>SIZE*13+reach||Math.abs(y-by)>SIZE*13+reach) return false;
     const hit=api.faces(bx,by,SIZE,SIZE).some(face=>{
       const [a,b]=api.span(face,y+.5);
-      return (a<=x&&x<b)||(reach>0&&api.near(face,x+.5,y+.5,reach));
+      return (a<=x&&x<b)||(force&&api.near(face,x+.5,y+.5,reach));
     });
     if(!hit) return false;
     if(!force&&now<nextHit) return true;
