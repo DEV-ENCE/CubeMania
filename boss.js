@@ -13,7 +13,7 @@ const HP=1000,SIZE=4.4,COUNT_MS=3000,DROP_MS=850,RING_MS=900,SHAKE_MS=700,SHATTE
 const DIRT_COUNT=46,DEBRIS_COUNT=90;
 // Left, right, top — the same flat shading as every cube, in boss black.
 const BODY=['#171a1f','#0d0f12','#252a32'];
-let api=null,phase='idle',hp=HP,stacks=0,dry=0,t0=0,deathAt=0,nextHit=0,lastTick=0,rings=null,shakeT=0,jigAt=0;
+let api=null,phase='idle',hp=HP,stacks=0,dry=0,t0=0,deathAt=0,nextHit=0,lastTick=0,rings=null,shakeT=0,jigAt=0,under=false;
 // Jell-o: every landed hit sends a subtle side-stretch through the massive
 // body — it widens a touch, squashes down and wobbles back on the same
 // damped spring the cubes use, just firmer for something this size.
@@ -28,7 +28,7 @@ function startCountdown(now){
   api.shrinkCubes(now);
 }
 function land(now){
-  phase='fight';nextHit=0;
+  phase='fight';nextHit=0;under=false;
   api.sfx('thump');
   api.bossMusic(true);
   rings={born:now};shakeT=now;
@@ -176,19 +176,24 @@ window.BOSS={
     if(Math.random()>=Math.pow(2,Math.floor(dry/2500))/10000) return;
     dry=0;startCountdown(now);
   },
-  // Hit test against the boss body; consumes the contact when it lands. Same
-  // rule as the cubes: a deliberate press reaches the body from the whole
-  // reach square, a drag contact only from the cursor point itself.
+  // Hit test against the boss body; consumes the contact when it lands. The
+  // radius makes the cursor bigger: with one live, the whole reach square
+  // reaches the body for presses and drag samples alike — but the body is
+  // touched once per coverage episode (the square arriving on it), the same
+  // single hit one crossing of the small cursor gives, so a sweeping square
+  // can't grind it down by lingering. A press always lands.
   tapHit(x,y,time,now,force,reach){
     if(phase!=='fight'||!api) return false;
     const {x:bx,y:by}=spot();
-    if(Math.abs(x-bx)>SIZE*13+reach||Math.abs(y-by)>SIZE*13+reach) return false;
+    if(Math.abs(x-bx)>SIZE*13+reach||Math.abs(y-by)>SIZE*13+reach){if(under)under=false;return false;}
     const hit=api.faces(bx,by,SIZE,SIZE).some(face=>{
       const [a,b]=api.span(face,y+.5);
-      return (a<=x&&x<b)||(force&&api.near(face,x+.5,y+.5,reach));
+      return (a<=x&&x<b)||(reach>0&&api.near(face,x+.5,y+.5,reach));
     });
-    if(!hit) return false;
+    if(!hit){if(under)under=false;return false;}
+    if(under&&!force) return true; // already touched this episode
     if(!force&&now<nextHit) return true;
+    under=true;
     nextHit=now+api.hitCooldown();
     hp-=api.damage();
     jigAt=now;
@@ -197,6 +202,8 @@ window.BOSS={
     api.schedule();
     return true;
   },
+  // The gesture ended: the next press or sweep starts a fresh episode.
+  clearContact(){under=false;},
   update(dt,now){
     if(!api||phase==='idle') return;
     if(phase==='count'){

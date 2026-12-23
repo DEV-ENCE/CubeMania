@@ -492,7 +492,7 @@ function shrinkCubes(now){
 }
 function respawnCubes(now){
   for(const c of game.cubes){
-    delete c.dying;delete c.shrinkAt;delete c.nextHit;
+    delete c.dying;delete c.shrinkAt;delete c.nextHit;delete c.under;
     Object.assign(c,spawnTraits(game.cubes),{born:now+300+random(0,900),grow:GROW_MS});
     solids.delete(c);
   }
@@ -628,30 +628,41 @@ function chip(state,i,c,now,preset){
 function tap(state,x,y,time,now,force,onHit){
   const reach=reachNow();
   if(BOSS.tapHit(x,y,time,now,force,reach)) return null; // the boss took the hit
-  // The CURSOR RADIUS is a bigger cursor, not extra clicks: a deliberate
-  // press clicks everything under the square, one chip per cube. A drag
-  // contact keeps the exact mining logic it has with no radius at all — only
-  // the cube under the cursor point, paced — so sweeping never multiplies
-  // the clicks per second. (Contacting every cube under the square on every
-  // sweep sample made each pass of a +295% square grind everything it covered
-  // for as long as it covered it: whole rows melted in one or two chips.)
-  // Boost values are snapshotted before the loop: a break mid-press can roll
-  // a rare event, and the rest of the press must not inherit it mid-swing.
-  const strength=EVT.boost('strength'),oneHit=EVT.oneHit(),wide=!!force;
+  // The CURSOR RADIUS is a bigger cursor, and dragging with it mines the
+  // whole square: with a radius live, every contact — a deliberate press or
+  // a sweeping drag sample — reaches every cube inside the square, exactly
+  // the footprint the indicator draws. The pace still belongs to classic
+  // drag-to-click: a cube is touched once per coverage episode, when the
+  // square arrives on it — the same single chip one crossing of the small
+  // cursor gives — and it stays untouched until the square leaves it again,
+  // so a sweep paints one chip wide across the field and can never
+  // machine-gun a cube apart by lingering (the old per-sample AoE ground
+  // everything it covered for as long as it covered it). With no radius the
+  // classic point cursor rules: every paced sample mines the cube under the
+  // point. Boost values are snapshotted before the loop: a break mid-contact
+  // can roll a rare event, and the rest of the contact must not inherit it.
+  const strength=EVT.boost('strength'),oneHit=EVT.oneHit(),wide=reach>0;
   let broke=null;
   for(let i=0;i<state.cubes.length;i++){
     const c=state.cubes[i];
-    if(c.dying) continue; // cubes shrunk by the boss vanish untouchable
     const height=growth(c,time)*c.size;
-    if(height<=0 || Math.abs(c.x-x)>22+reach || Math.abs(c.y-y)>24+reach) continue;
-    const hit=faces(c.x,floorY(c),c.size,height).some(face=>{
-      const [a,b]=span(face,y+.5);return (a<=x && x<b) || (wide && near(face,x+.5,y+.5,reach));
-    });
-    if(!hit) continue;
+    let covered=false;
+    if(!c.dying && height>0 && Math.abs(c.x-x)<=22+reach && Math.abs(c.y-y)<=24+reach)
+      covered=faces(c.x,floorY(c),c.size,height).some(face=>{
+        const [a,b]=span(face,y+.5);return (a<=x && x<b) || (wide && near(face,x+.5,y+.5,reach));
+      });
+    if(!covered){ // outside the square: the contact episode with it is over
+      if(c.under) delete c.under;
+      continue; // dying cubes shrunk by the boss vanish untouchable
+    }
     // Mine, don't shatter: contacts are paced, and only the damage-dealing
     // ones chip; the wobble lives inside chip(), the click stays with you.
     if(c.hp==null) c.hp=CLICKS[c.value];
-    if(!force && now<c.nextHit) continue;
+    if(wide){
+      if(c.under && !force) continue; // already touched while covered
+      if(!force && now<c.nextHit) continue; // wiggle backstop: no re-chip spam
+      c.under=true; // this square now owns the touch on this cube
+    }else if(!force && now<c.nextHit) continue;
     c.nextHit=now+HIT_COOLDOWN;
     sfx('click'); // every player contact clicks; the final one also scores below
     const old=chip(state,i,c,now,{strength,oneHit});
@@ -943,16 +954,26 @@ canvas.onpointerdown=e=>{
 };
 canvas.onpointermove=e=>{
   if(!strokes.has(e.pointerId)) return;
-  if(e.pointerType==='mouse' && !(e.buttons&1)){strokes.delete(e.pointerId);return;}
+  if(e.pointerType==='mouse' && !(e.buttons&1)){strokes.delete(e.pointerId);clearContacts();return;}
   const samples=e.getCoalescedEvents?.();
   if(samples?.length) for(const sample of samples) trace(sample);
   trace(e);
 };
+// A finished gesture ends every contact episode: the "already touched by
+// this square" marks live only while the gesture lasts, so the next press or
+// sweep touches fresh and rapid taps keep landing like rapid taps.
+function clearContacts(){
+  for(const c of game.cubes) if(c.under) delete c.under;
+  BOSS.clearContact();
+}
 canvas.onpointerup=e=>{
   if(strokes.has(e.pointerId)) trace(e);
   strokes.delete(e.pointerId);
+  clearContacts();
 };
-canvas.onpointercancel=canvas.onlostpointercapture=e=>strokes.delete(e.pointerId);
+canvas.onpointercancel=canvas.onlostpointercapture=e=>{
+  strokes.delete(e.pointerId);clearContacts();
+};
 // The CURSOR RADIUS square: while a radius boost is live, the boundary of the
 // mining zone traces the pointer as a shimmer that warps the surface — no
 // stroke, no fill, nothing drawn at all. A snapshot of the scene is taken and
@@ -1141,11 +1162,11 @@ if(location.hash==='#test'){
   if(near(sq,20,-17,16)) throw Error('Square reach outside failed');
   EVT.reset();EVT.force(0);
   if(EVT.boost('points')<2) throw Error('Live common boost failed');
-  // AoE press: the radius is a bigger cursor — one deliberate press clicks
-  // every cube inside the reach square, one chip per cube. A drag contact,
-  // though, keeps the exact no-radius logic: a paced sample mines only the
-  // cube under the cursor point, so sweeping never multiplies the clicks per
-  // second (the old AoE drag turned every pass of the square into a melt).
+  // AoE: the radius is a bigger cursor, and dragging mines the whole square —
+  // press and sweep share the exact indicator footprint. The pace is classic
+  // drag-to-click: a cube is touched once per coverage episode (the square
+  // arriving on it) and not again until the square leaves, so a sweep paints
+  // one chip wide instead of grinding everything it lingers over.
   for(let i=0;i<400;i++){EVT.reset();EVT.force(1);if(EVT.boost('radius')===300)break;}
   if(EVT.boost('radius')!==300) throw Error('AoE reroll failed');
   const aoe=layout(16/9,CUBE_COUNT,null,-500),aoeNow=9000,aoeReach=reachNow();
@@ -1159,13 +1180,18 @@ if(location.hash==='#test'){
     if(Math.abs(c.x-aim.x)>22+aoeReach||Math.abs(c.y-aim.y)>24+aoeReach) throw Error('AoE out of zone failed');
   }
   if(aoeChipped<2) throw Error('AoE press failed');
-  // The same square, but a paced drag sample 150ms later: exactly ONE cube
-  // (the one containing the point) takes a second chip — the radius must not
-  // duplicate drag clicks onto everything the square covers.
-  tap(aoe,aim.x,aim.y,aoeNow+150,aoeNow+150);
-  let dragChipped=0;
-  for(const c of aoe.cubes) if(c.hp===CLICKS[c.value]-2) dragChipped++;
-  if(dragChipped!==1) throw Error('AoE drag duplication failed');
+  // Continuous coverage: four more drag samples, each past the 100ms contact
+  // cooldown, must not add a single chip — a cube is touched once per
+  // episode, no matter how long the square stays on it.
+  for(let k=1;k<=4;k++) tap(aoe,aim.x,aim.y,aoeNow+170*k,aoeNow+170*k);
+  for(const c of aoe.cubes)
+    if(c.hp!=null&&c.hp<CLICKS[c.value]-1) throw Error('AoE coverage melt failed');
+  // Moving the square away ends the episode; sweeping back touches again.
+  tap(aoe,aim.x+220,aim.y,aoeNow+900,aoeNow+900);
+  tap(aoe,aim.x,aim.y,aoeNow+1000,aoeNow+1000);
+  if(aim.hp!==CLICKS[aim.value]-2) throw Error('AoE re-entry failed');
+  for(const c of aoe.cubes)
+    if(c.hp!=null&&c.hp<CLICKS[c.value]-2) throw Error('AoE re-entry melt failed');
   EVT.reset();EVT.force(0);
   // AUTO BREAK: staged mining — each tick chips the next cube one hit deeper,
   // never instantly, and nothing scores until a cube finally gives.
