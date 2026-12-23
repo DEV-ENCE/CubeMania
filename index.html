@@ -225,8 +225,10 @@ function packSave(){
     +Math.round((c.size||0)*100)+'.'+Math.round((c.phase||0)*1000)).join('|');
   // Version 4 carries the whole event stack as the string events.js packs;
   // older versions still load — their event encodings are understood there.
+  // The boss dry spell rides along so the pity ramp survives a reload; old
+  // saves simply have no field and read as 0.
   return ['4',String(Math.max(0,Math.floor(game.coins))),game.w+'.'+game.h,cubes,
-    EVT.pack(),String(Math.max(0,BOSS.stacks()))].join('~');
+    EVT.pack(),String(Math.max(0,BOSS.stacks())),String(Math.max(0,BOSS.dry()))].join('~');
 }
 function writeSave(){
   if(!BOSS.saveSafe()) return; // the boss sequence is never saved mid-fight
@@ -236,9 +238,10 @@ function writeSave(){
 }
 function parseSave(str){
   try{
-    const [ver,coins,dims,list,ev,stacks]=str.split('~');
+    const [ver,coins,dims,list,ev,stacks,bossDry]=str.split('~');
     const [w,h]=dims.split('.').map(Number),coinsN=+coins,
-      stacksN=ver==='1'?0:Math.max(0,+stacks||0);
+      stacksN=ver==='1'?0:Math.max(0,+stacks||0),
+      dryN=bossDry==null?null:Math.max(0,Math.floor(+bossDry||0));
     if(!(ver==='1'||ver==='2'||ver==='3'||ver==='4')||!(coinsN>=0)||!(w>=120)||!(h>=120)) return null;
     const cubes=list.split('|').map(s=>{
       const [x,y,v,sz,ph]=s.split('.').map(Number);
@@ -251,7 +254,7 @@ function parseSave(str){
     // The event field is validated (and, for old saves, decoded) by events.js;
     // a bad one just restores a fresh timer instead of failing the whole save.
     return {coins:coinsN,w,h,cubes:cubes.slice(0,CUBE_COUNT),spare:cubes.slice(CUBE_COUNT),
-      event:ev,stacks:stacksN};
+      event:ev,stacks:stacksN,bossDry:dryN};
   }catch(e){return null;}
 }
 function readSave(){
@@ -313,6 +316,10 @@ function spawnAll(now){
     }
     game.coins=save.coins;
     BOSS.setStacks(save.stacks||0);
+    // Old saves never counted dry breaks, but a save with a defeated boss is
+    // by definition deep into a spell — grant mid-ramp credit so the current
+    // drought counts toward the pity ramp instead of restarting from zero.
+    BOSS.setDry(save.bossDry!=null?save.bossDry:(save.stacks?5000:0));
     EVT.loadEvent(save.event); // false just leaves a fresh event timer
   }else for(const c of game.cubes){
     c.born=now+LOADER_DELAY+250+Math.random()*LOADER_STAGGER;c.grow=GROW_MS;
@@ -615,9 +622,16 @@ function chip(state,i,c,now){
   if(!EVT.oneHit() && (c.hp-=EVT.boost('strength'))>0){schedule();return null;}
   return replace(state,i,now);
 }
-function tap(state,x,y,time,now,force){
+function tap(state,x,y,time,now,force,onHit){
   const reach=reachNow();
   if(BOSS.tapHit(x,y,time,now,force,reach)) return null; // the boss took the hit
+  // Every cube inside the reach square takes its contact: with a big CURSOR
+  // RADIUS one tap or sweep sample covers many cubes at once, so the first
+  // candidate can no longer swallow the sample, and a cube that is still on
+  // its contact cooldown steps aside instead of vetoing the rest. Each cube
+  // keeps its own 100ms pacing, so a sweeping square mines smoothly instead
+  // of machine-gunning a single spot.
+  let broke=null;
   for(let i=0;i<state.cubes.length;i++){
     const c=state.cubes[i];
     if(c.dying) continue; // cubes shrunk by the boss vanish untouchable
@@ -630,12 +644,13 @@ function tap(state,x,y,time,now,force){
     // Mine, don't shatter: contacts are paced, and only the damage-dealing
     // ones chip; the wobble lives inside chip(), the click stays with you.
     if(c.hp==null) c.hp=CLICKS[c.value];
-    if(!force && now<c.nextHit) return null;
+    if(!force && now<c.nextHit) continue;
     c.nextHit=now+HIT_COOLDOWN;
     sfx('click'); // every player contact clicks; the final one also scores below
-    return chip(state,i,c,now);
+    const old=chip(state,i,c,now);
+    if(old){broke=old;if(onHit) onHit(old,time,now);}
   }
-  return null;
+  return broke;
 }
 function check(){
   for(const count of [25,35,50]){
@@ -892,8 +907,10 @@ function sweep(state,a,b,time,now,onHit,force){
   const dx=b.x-a.x,dy=b.y-a.y,n=Math.max(1,Math.abs(dx),Math.abs(dy));
   for(let i=1;i<=n;i++){
     const x=Math.round(a.x+dx*i/n),y=Math.round(a.y+dy*i/n);
-    let hit;
-    while((hit=tap(state,x,y,time,now,force))) onHit(hit,time,now);
+    // One contact per sample: tap() already reaches every cube in the square
+    // and reports each break itself, so a drain loop here would re-mine the
+    // whole zone on forced presses and shatter it instantly.
+    tap(state,x,y,time,now,onHit,force);
   }
 }
 function pop(c,time,now){
@@ -1051,7 +1068,7 @@ if(location.hash==='#test'){
   while(BOSS.fighting()&&hits<2000){BOSS.tapHit(spot.x+1,spot.y+1,0,5000+hits*10,true,0);hits++;}
   if(BOSS.stacks()!==2||BOSS.pointsMult()!==1.2) throw Error('Boss stacking failed');
   if(game.coins!==coinsBefore+Math.round(5000*1.1)+Math.round(5000*1.2)) throw Error('Boss payout failed');
-  BOSS.update(0,12000); // let the shatter window pass so the game is left idle
+  BOSS.update(0,30000); // let the shatter window pass so the game is left idle
   // Rare events: force each one on and prove it activates, stacks, packs and
   // scores. Forcing adds to the stack instead of replacing — by the end every
   // rare is live at once and nothing cancelled anything.
@@ -1082,7 +1099,9 @@ if(location.hash==='#test'){
   // live activation must fold its boost in exactly like a save restore does.
   EVT.reset();EVT.force(1);
   const ring=reachNow();
-  if(!(ring>CURSOR_REACH&&ring<=CURSOR_REACH*4+1e-9)) throw Error('Reach square failed');
+  // The event rolls +10%..+300% and reachNow() scales the base radius by it:
+  // reach lands anywhere in [CURSOR_REACH*.1, CURSOR_REACH*3].
+  if(!(ring>=CURSOR_REACH*.1-1e-9&&ring<=CURSOR_REACH*3+1e-9)) throw Error('Reach square failed r='+ring+' boost='+EVT.boost('radius'));
   // Square reach geometry: an axis point mines exactly at reach and not one
   // pixel further, while diagonal corners extend past what a circle allowed.
   const sq=[[0,0],[32,0],[32,32],[0,32]];
@@ -1091,6 +1110,23 @@ if(location.hash==='#test'){
   if(near(sq,20,-17,16)) throw Error('Square reach outside failed');
   EVT.reset();EVT.force(0);
   if(EVT.boost('points')<2) throw Error('Live common boost failed');
+  // AoE reach: one tap contacts EVERY cube inside the reach square. The old
+  // single-target sample chipped the first candidate in array order and left
+  // the rest of a +295% square untouched while every contact still clicked.
+  for(let i=0;i<400;i++){EVT.reset();EVT.force(1);if(EVT.boost('radius')===300)break;}
+  if(EVT.boost('radius')!==300) throw Error('AoE reroll failed');
+  const aoe=layout(16/9,CUBE_COUNT,null,-500),aoeNow=9000,aoeReach=reachNow();
+  const aim=aoe.cubes.reduce((best,c)=>Math.abs(c.x-aoe.w/2)+Math.abs(c.y-aoe.h/2)<
+    Math.abs(best.x-aoe.w/2)+Math.abs(best.y-aoe.h/2)?c:best,aoe.cubes[0]);
+  tap(aoe,aim.x,aim.y,aoeNow,aoeNow);
+  let aoeChipped=0;
+  for(const c of aoe.cubes){
+    if(c.hp!==CLICKS[c.value]-1) continue; // hp was null: set, then one chip off
+    aoeChipped++;
+    if(Math.abs(c.x-aim.x)>22+aoeReach||Math.abs(c.y-aim.y)>24+aoeReach) throw Error('AoE out of zone failed');
+  }
+  if(aoeChipped<2) throw Error('AoE multi-chip failed');
+  EVT.reset();EVT.force(0);
   // AUTO BREAK: staged mining — each tick chips the next cube one hit deeper,
   // never instantly, and nothing scores until a cube finally gives.
   EVT.reset();
@@ -1101,6 +1137,17 @@ if(location.hash==='#test'){
   if(chipped.length!==2||chipped.some(c=>c.hp!==CLICKS[c.value]-1)) throw Error('Auto break staging failed: '+chipped.length+' chipped ['+chipped.map(c=>c.hp+'/'+CLICKS[c.value])+']');
   if(game.cubes.some(c=>c.dying)) throw Error('Auto break must break by stages');
   BOSS.roll=naturalRoll; // hand the 1-in-10,000 back to the real game
+  // Boss pity: dry broken blocks raise the odds — deep enough into a spell
+  // the next break is certain, and a spawn clears the count.
+  BOSS.setDry(50000);
+  BOSS.roll(0);
+  if(!BOSS.active()) throw Error('Boss pity spawn failed');
+  if(BOSS.dry()!==0) throw Error('Boss pity reset failed');
+  BOSS.update(0,3500);BOSS.update(0,4600);
+  hits=1;
+  while(BOSS.fighting()&&hits<2000){BOSS.tapHit(spot.x+1,spot.y+1,0,6000+hits*10,true,0);hits++;}
+  if(BOSS.stacks()!==3) throw Error('Boss pity stacks failed');
+  BOSS.update(0,30000);
   console.info('Click, drag, placement, gold, boss and event checks passed');
 }
 </script>

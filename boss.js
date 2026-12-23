@@ -13,7 +13,7 @@ const HP=1000,SIZE=4.4,COUNT_MS=3000,DROP_MS=850,RING_MS=900,SHAKE_MS=700,SHATTE
 const DIRT_COUNT=46,DEBRIS_COUNT=90;
 // Left, right, top — the same flat shading as every cube, in boss black.
 const BODY=['#171a1f','#0d0f12','#252a32'];
-let api=null,phase='idle',hp=HP,stacks=0,t0=0,deathAt=0,nextHit=0,lastTick=0,rings=null,shakeT=0,jigAt=0;
+let api=null,phase='idle',hp=HP,stacks=0,dry=0,t0=0,deathAt=0,nextHit=0,lastTick=0,rings=null,shakeT=0,jigAt=0;
 // Jell-o: every landed hit sends a subtle side-stretch through the massive
 // body — it widens a touch, squashes down and wobbles back on the same
 // damped spring the cubes use, just firmer for something this size.
@@ -165,8 +165,17 @@ function drawRings(now,bx,by){
 }
 window.BOSS={
   attach(a){api=a;},
-  // Called once per broken block; 1 in 10,000 wakes the boss.
-  roll(now){if(!api||phase!=='idle'||Math.random()>=1/10000)return;startCountdown(now);},
+  // Called once per broken block; 1 in 10,000 wakes the boss — exactly the
+  // designed rarity while the spell is young. A dry spell doubles the odds
+  // every 2,500 fruitless breaks, so no unlucky streak can starve the boss
+  // forever: most spells end inside ~10k blocks and none realistically past
+  // ~15k, while a lucky early roll still happens exactly as before.
+  roll(now){
+    if(!api||phase!=='idle') return;
+    dry++;
+    if(Math.random()>=Math.pow(2,Math.floor(dry/2500))/10000) return;
+    dry=0;startCountdown(now);
+  },
   // Hit test against the boss body; consumes the contact when it lands.
   tapHit(x,y,time,now,force,reach){
     if(phase!=='fight'||!api) return false;
@@ -222,6 +231,8 @@ window.BOSS={
   boostText(){return stacks>0?'+'+(stacks*10)+'%':null;},
   stacks(){return stacks;},
   setStacks(n){stacks=n||0;},
+  dry(){return dry;},
+  setDry(n){dry=Math.max(0,Math.floor(+n||0));},
   force(now){if(api&&phase!=='count')startCountdown(now);} // hidden test hook
 };
 })();
