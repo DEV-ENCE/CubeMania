@@ -21,7 +21,7 @@
 const EVENT_GAP=[20000,45000], COUNTDOWN_MS=5000, EVENT_MS=[20000,120000];
 // AUTO BREAK lands one mining contact per tick — staged exactly like real
 // hits, so cracks deepen cube by cube across the field, never instantly.
-const AUTO_MS=420;
+const AUTO_MS=100;
 // The most events that may run at once; beyond this the timer just re-rolls.
 const STACK_MAX=8;
 // Boss fights pull boosts in fast: waits collapse to this short gap while the
@@ -32,7 +32,7 @@ const BOSS_GAP=[6000,9000];
 // at the same boost — AUTO BREAK joins after it for the same reason.
 const COMMON=[
   {key:'points',name:'POINTS X',min:2,max:5,step:1,unit:''},
-  {key:'radius',name:'CURSOR RADIUS +',min:10,max:300,step:5,unit:'%'},
+  {key:'radius',name:'INCREASED RADIUS +',min:10,max:300,step:5,unit:'%'},
   {key:'spawn',name:'SPAWN RATE +',min:10,max:100,step:5,unit:'%'},
   {key:'luck',name:'CUBE LUCK +',min:5,max:50,step:5,unit:'%'},
   {key:'strength',name:'BREAKING STRENGTH X',min:2,max:10,step:1,unit:''},
